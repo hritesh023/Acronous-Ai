@@ -62,7 +62,7 @@ GPU_ENABLED = "false"
 # Full multi-tier catalog lives in code (BILLING_CATALOG in cloudflare-worker.js,
 # mirrored in Acronous-landing-page/billing/plans.json):
 #   AI: starter 149 / plus 449* / pro 999 / ultra 2499 | Nav AI: 99 / 299* / 699 / 1499
-#   Equyvo: plus 49 / premium 149* / creator 399* / creator_pro 799 | One bundle 699
+#   Equyvo: plus 79 / premium 149* / creator 499* / creator_pro 1499 | One bundle 699
 #   API packs (one-time credits): 99->1k / 499->6k / 999->14k / 2499->40k
 FREE_CHAT_PER_DAY = "20"
 FREE_IMAGE_PER_DAY = "3"
