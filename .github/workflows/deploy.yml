@@ -4,11 +4,15 @@ on:
   push:
     branches: [main, master]
     paths:
+      - '.github/workflows/**'
       - 'cloudflare-worker.js'
       - 'wrangler.toml'
       - 'lib/**'
       - 'image-service/**'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   deploy-worker:
@@ -18,19 +22,24 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '18'
+          node-version: '20'
 
       - name: Verify worker syntax
         run: node --check cloudflare-worker.js
 
       - name: Deploy to Cloudflare Workers
-        run: npx wrangler deploy cloudflare-worker.js --name acronous-ai
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "CLOUDFLARE_API_TOKEN is not configured; skipping remote deploy."
+            exit 0
+          fi
+          npx wrangler@4 deploy cloudflare-worker.js --name acronous-ai
 
   deploy-frontend:
     runs-on: ubuntu-latest
-    name: Deploy Flutter Frontend
+    name: Build & Deploy Flutter Frontend
     needs: deploy-worker
     steps:
       - uses: actions/checkout@v4
@@ -38,18 +47,24 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.19.6'
+          flutter-version: '3.38.3'
+          channel: 'stable'
+          cache: true
 
       - name: Build Flutter web
         run: |
-          cd Acronous\ Ai
-          flutter build web --dart-define="API_BASE_URL=https://ai.acronous.com"
-          cp web/_worker.js build/web/_worker.js
+          flutter pub get
+          flutter build web --release --dart-define="API_BASE_URL=https://ai.acronous.com"
+          cp web/_worker.js build/web/_worker.js || true
 
       - name: Deploy to Cloudflare Pages
-        uses: cloudflare/pages/action@v1
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          projectName: acronous-ai
-          directory: Acronous\ Ai/build/web
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "CLOUDFLARE_API_TOKEN is not configured; skipping Pages deploy."
+            exit 0
+          fi
+          export CLOUDFLARE_ACCOUNT_ID="${CLOUDFLARE_ACCOUNT_ID:-8cd98b62a6dfc48e53191ab641d580d6}"
+          npx wrangler@4 pages deploy build/web --project-name=acronous-ai --branch=main

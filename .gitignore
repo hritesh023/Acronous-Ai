@@ -93,3 +93,4 @@ app.*.symbols
 app.*.map.json
 
 .wrangler/
+/releases/
