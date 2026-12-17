@@ -2095,6 +2095,51 @@ def search_wikipedia(query: str, max_results: int = 3) -> str:
         logging.warning(f"Wikipedia search error: {e}")
         return ""
 
+def search_duckduckgo_json(query: str, max_results: int = 8):
+    """Structured DuckDuckGo HTML results (title/url/snippet) for Navigwiz."""
+    try:
+        url = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}"
+        resp = requests.get(url, headers=SEARCH_HEADERS, timeout=10)
+        if resp.status_code != 200:
+            return []
+        from bs4 import BeautifulSoup
+        from urllib.parse import parse_qs, urlparse
+        soup = BeautifulSoup(resp.text, "html.parser")
+        out = []
+        for result in soup.select(".result")[:max_results]:
+            title_el = result.select_one(".result__title a")
+            snippet_el = result.select_one(".result__snippet")
+            if not title_el:
+                continue
+            title = title_el.get_text(" ", strip=True)
+            link = title_el.get("href", "")
+            if "uddg=" in link:
+                try:
+                    qs = parse_qs(urlparse(link).query)
+                    link = qs.get("uddg", [""])[0]
+                except Exception:
+                    pass
+            snippet = snippet_el.get_text(" ", strip=True) if snippet_el else ""
+            if title and link.startswith("http"):
+                out.append({"title": title, "url": link, "snippet": snippet})
+        return out
+    except Exception as e:
+        logging.warning(f"Python structured search error: {e}")
+        return []
+
+
+@app.get("/search-json")
+async def api_search_json(
+    q: str = Query(..., description="Search query"),
+    max_results: int = Query(8, description="Maximum results"),
+):
+    """Structured free web search for Naviwiz browser results."""
+    import asyncio
+    loop = asyncio.get_event_loop()
+    results = await loop.run_in_executor(None, search_duckduckgo_json, q, max(1, min(max_results, 15)))
+    return {"query": q, "results": results, "source": "duckduckgo" if results else "none"}
+
+
 @app.get("/search")
 async def api_search(
     q: str = Query(..., description="Search query"),
