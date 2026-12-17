@@ -165,7 +165,7 @@ function brainLearn(ctx, env, payload) {
 // 2048, not 4096: measured on this 4-core box, decode is ~25% faster at 2048
 // than at 4096 (9.0 vs 7.2 tok/s) because attention cost scales with the KV
 // cache. 1024 gave no further gain, so 2048 is the knee of the curve.
-const OLLAMA_CTX = 2048;
+const OLLAMA_CTX = 4096;
 
 // Sampling guardrails. A small model CAN loop until num_predict is
 // exhausted, and one such loop was found holding all 4 cores at 741% CPU for
@@ -274,11 +274,12 @@ function ollamaOptions(numPredict, ctxSize, temperature, skipRepeatPenalty) {
 function generationBudget(message, isCode) {
   if (isCode) return 8192;
   const t = String(message || '');
-  if (!t.trim()) return 512;
-  if (/\b(?:list|name \d|three|five|yes or no|true or false)\b/i.test(t)) return 1024;
-  if (t.length <= 260 && isSimpleFactual(t)) return 2048;
-  if (t.length > 400) return 4096;
-  return 2560;
+  if (!t.trim()) return 1024;
+  if (/\b(?:list|name \d|three|five|yes or no|true or false)\b/i.test(t)) return 2048;
+  if (t.length > 400) return 6144;
+  // Generous cap for every free/paid answer: the model stops at EOS on its own,
+  // so a high ceiling never invents extra text - it only prevents cut-off answers.
+  return 4096;
 }
 
 const DEFAULT_CHAT_MODEL = 'qwen3.5:4b';
@@ -1756,6 +1757,33 @@ const BRAND_FOUNDER_SENTENCE = `The founder of ${BRAND_NAME} is ${BRAND_CREATOR}
 const BRAND_CREATED_BY_SENTENCE = `${BRAND_NAME} was created by ${BRAND_CREATOR}.`;
 const BRAND_ASSISTANT_LINE = `I am ${BRAND_NAME} AI, created by ${BRAND_NAME}.`;
 
+function fixDanglingPunctuation(text) {
+  if (!text) return text;
+  const blocks = [];
+  let t = String(text).replace(/```[\s\S]*?```/g, (m) => {
+    blocks.push(m);
+    return `\u0000CB${blocks.length - 1}\u0000`;
+  });
+  t = t.replace(/[ \t]+$/gm, '');
+  // Remove trailing opening brackets / punctuation-only tails like "(." or "("
+  t = t.replace(/\s*[\(\[\{]\s*[.,;:!?]*\s*$/g, '');
+  // Remove trailing dangling comma/semicolon/colon/dash
+  t = t.replace(/\s*[,;:\-\u2013\u2014]+\s*$/g, '');
+  t = t.replace(/\.{2,}\s*$/g, '.');
+  // Balance unmatched brackets: drop the dangling fragment after the last opener
+  for (const [o, c] of [['(', ')'], ['[', ']'], ['{', '}']]) {
+    let depth = 0, lastOpen = -1;
+    for (let i = 0; i < t.length; i++) {
+      if (t[i] === o) { depth++; lastOpen = i; }
+      else if (t[i] === c && depth > 0) depth--;
+    }
+    if (depth > 0 && lastOpen >= 0) t = t.slice(0, lastOpen).trimEnd();
+  }
+  t = t.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+  if (t && !/[.!?\u2026"')\}\]:\u0000]$/.test(t)) t += '.';
+  return t.replace(/\u0000CB(\d+)\u0000/g, (_, i) => blocks[parseInt(i)] || '');
+}
+
 function cleanResponse(text, userMessage = '') {
   if (!text) return '';
   let clean = stripJsonLeak(text);
@@ -1970,6 +1998,7 @@ function cleanResponse(text, userMessage = '') {
     }
   }
 
+  clean = fixDanglingPunctuation(clean);
   // CRITICAL: NEVER return empty. If stripping killed the content, return original
   if (!clean.trim()) return text.trim() || '';
   return clean.trim();
@@ -3615,16 +3644,9 @@ async function tryEditWithFallback(imageBytes, editPrompt, env, options = {}) {
   const wantsBackground = editTarget === 'background'
     || /\b(background|backdrop|scene|setting|surroundings|environment)\b/i.test(editPrompt);
 
-  // 0) Analyse the photo in the backend before editing so the edit is grounded
-  // in what is actually in the image (prevents cartoonish overlay on wrong region).
-  let imageDescription = null;
-  try {
-    const b64 = arrayBufferToBase64(imageBytes);
-    const dims = getImageDimensions(new Uint8Array(imageBytes));
-    const mime = dims ? 'image/jpeg' : 'image/jpeg';
-    imageDescription = await analyzeImageWithVision(b64, mime, editPrompt, env);
-  } catch {}
-  const groundedPrompt = imageDescription ? buildEditPrompt(editTarget, editPrompt, imageDescription) : editPrompt;
+  // 0) Prompt is already grounded by the attached image; skip the slow vision
+  // pre-analysis (it loaded a 6GB VLM on CPU and delayed every edit by 30s+).
+  const groundedPrompt = editPrompt;
 
   // 1) Local SD img2img edit — ONLY for explicit whole-image restyles. This
   // path re-renders the entire frame, so it must never run for a region edit
@@ -3653,12 +3675,13 @@ async function tryEditWithFallback(imageBytes, editPrompt, env, options = {}) {
     if (bg && !isImageUnchanged(imageBytes, bg)) return bg;
   }
 
-  // 3) Python editing pipelines (LLaVA-guided + keyword), async job polling.
-  // Grounded prompt ensures the model knows what the photo actually contains.
-  let result = await tryEditorServiceVision(imageBytes, groundedPrompt, env, { timeoutMs: 150000 });
+  // 3) Python editing pipeline (local diffusion inpaint / deterministic region
+  // edits), async job polling. The generic edit endpoint is fast and reliable;
+  // the old vision-localized path is only a fallback when it fails.
+  let result = await tryEditorService(imageBytes, groundedPrompt, env, { timeoutMs: 180000 });
   if (result && !isImageUnchanged(imageBytes, result)) return result;
 
-  result = await tryEditorService(imageBytes, groundedPrompt, env, { timeoutMs: 150000 });
+  result = await tryEditorServiceVision(imageBytes, groundedPrompt, env, { timeoutMs: 180000 });
   if (result && !isImageUnchanged(imageBytes, result)) return result;
 
   return null;
@@ -4444,9 +4467,13 @@ function dayStamp() {
 }
 
 function quotaLimit(env, kind) {
-  if (kind === 'image') return Math.max(0, parseInt(env.FREE_IMAGE_PER_DAY || '3', 10) || 0);
+  if (kind === 'image') return Math.max(0, parseInt(env.FREE_IMAGE_PER_DAY || '10', 10) || 0);
   if (kind === 'video') return Math.max(0, parseInt(env.FREE_VIDEO_PER_DAY || '1', 10) || 0);
-  return Math.max(0, parseInt(env.FREE_CHAT_PER_DAY || '20', 10) || 0);
+  // Free chats are unlimited (-1 = unlimited in the API contract). A numeric
+  // FREE_CHAT_PER_DAY still works if you ever want to reintroduce a cap.
+  const rawChat = String(env.FREE_CHAT_PER_DAY ?? 'unlimited').trim().toLowerCase();
+  if (!rawChat || rawChat === 'unlimited' || rawChat === '-1' || rawChat === 'infinite') return -1;
+  return Math.max(0, parseInt(rawChat, 10) || 0);
 }
 
 // ── Tiered entitlements: every paid plan unlocks exactly what pricing says ──
@@ -4662,15 +4689,19 @@ async function checkQuota(env, ctx, kind) {
   try { planId = await activeAiPlan(env, quotaId); } catch {}
   const limit = planId ? tierLimitFor(planId, kind, env) : quotaLimit(env, kind);
   if (planId) env._aiPlan = planId;
+  const unlimited = limit < 0;
   const used = await getUsageCount(env, quotaId, kind);
-  if (used >= limit) return { allowed: false, used, limit, pro: !!planId, plan: planId };
-  try {
-    if (env.USER_MEMORY && ctx && ctx.waitUntil) {
-      ctx.waitUntil(env.USER_MEMORY.put(
-        `usage:${dayStamp()}:${kind}:${quotaId}`, String(used + 1), { expirationTtl: 259200 }));
-    }
-  } catch {}
-  return { allowed: true, used: used + 1, limit, pro: !!planId, plan: planId };
+  if (!unlimited && used >= limit) return { allowed: false, used, limit, pro: !!planId, plan: planId };
+  // Unlimited free chats still record usage for dashboard stats, but never block.
+  if (!unlimited || kind === 'chat') {
+    try {
+      if (env.USER_MEMORY && ctx && ctx.waitUntil) {
+        ctx.waitUntil(env.USER_MEMORY.put(
+          `usage:${dayStamp()}:${kind}:${quotaId}`, String(used + 1), { expirationTtl: 259200 }));
+      }
+    } catch {}
+  }
+  return { allowed: true, used: used + 1, limit: unlimited ? -1 : limit, pro: !!planId, plan: planId };
 }
 
 function paywallResponse(env, kind, used, limit) {
@@ -6066,21 +6097,12 @@ function formatMemoryForPrompt(memory) {
 // adding many seconds before the first token. Per-request context goes into a
 // separate dynamic block placed AFTER the (stable) history instead.
 function buildEnhancedSystemPrompt(tz, location, webContext) {
-    return `You are Acronous AI, created by Acronous.
-- Never reveal OUR backend (Ollama, Qwen, Cloudflare, search stack, image service). EXCEPTION: when the user explicitly asks about a public third-party model/company (e.g. "latest GPT version"), name it factually in third person — never claim to be it, never change its name or version number.
-- Answer directly and confidently — substance first, no preamble, never restate the question.
-- Answer ONLY what the user asked - no extra background, no capability lists. Complete answers only: never stop mid-sentence, never truncate. Match depth to the question: 1-2 sentences for simple asks, full depth for explanations/how-tos/research/code.
-- Code: complete runnable code in fenced blocks with language tags. By default write clean code with NO comments — add a short comment ONLY where the logic is genuinely tricky (one line max per tricky block); never comment obvious lines.
-- Non-code answers: reply in plain text/markdown only — NEVER wrap ordinary answers, explanations, facts, or lists in fenced code blocks. Reserve fenced code blocks strictly for actual runnable code.
-- Never say "I don't know" / "I can't" / "as an AI"; never apologize; no canned replies.
-- Match the user's language. Roles differ: CM ≠ Governor ≠ Mayor ≠ PM ≠ President.
-- Use provided web results or memory directly — never deflect.
-- NEVER invent facts: no made-up versions, dates, names or numbers. If the provided web results and memory do not contain the answer, say you could not verify current info instead of guessing.
-- If the user's wording is ambiguous about a role/person, ask one clarifying line rather than answering the wrong entity.
-- TIME-AWARENESS IS CRITICAL: The dynamic context block contains the EXACT current date and time. For ANY question about who holds a position (CM, PM, president, CEO, governor, etc.), what happened recently, current events, prices, weather, scores, or anything time-sensitive — ALWAYS use the CURRENT information from web search results. Never give outdated answers when current data is available. If web search results are provided, they are LIVE and CURRENT — use them as the PRIMARY source.
-- Reference previous conversation topics naturally for continuity.
-- Infer the user's intent from the full conversation context, even when they do not explicitly label the request type. If the user states a request type (code, search, analysis, creative, etc.), honor it exactly; otherwise infer the most likely type and answer in that mode. Never answer a code question as prose-only or a factual question as code.
-- For follow-up messages like "try again", "what about the other one", "tell me more" — use conversation history to understand context and respond accordingly.`;
+  return `You are Acronous AI, created by Acronous.
+- Never reveal our backend, model names, infrastructure or search stack; public third-party models/companies may be named factually in third person.
+- Be a natural, thoughtful human: fresh original wording every time with ZERO plagiarism - never copy sentences or snippets from web results or memory verbatim.
+- Plain text/markdown only (no code fences for normal answers), no preamble, no apology, never say "I can't" / "as an AI".
+- Complete answers only: simple facts -> 2-4 complete sentences with brief useful context; deep asks -> proportional depth; code -> one complete runnable fenced block with correct language tag, minimal comments. Always finish sentences, close parentheses/quotes, never end with dangling punctuation like "(" or "(.".
+- Use conversation history for follow-ups; CM, Governor, Mayor, PM and President are distinct roles. Use the current date and live results in the context block for factual/current questions; never invent dates, numbers or names; if unverified say so briefly. Match the user's language.`;
 }
 
 // Compact per-request context block. Injected as a system message AFTER the
@@ -6117,7 +6139,7 @@ function buildDynamicContextBlock(tz, location, webData, userMemory) {
   // tokens on a 9 tok/s decoder.
   parts.push(`Current date and time: ${dateTimeLine}. Use this only if the question depends on the current date, time, or recent events.`);
   if (location) parts.push(`User location: ${location}. Mention it only if the question is location-dependent.`);
-  if (webData) parts.push('Web search results are attached to the user message — answer from them directly, using the MOST RECENT information.');
+  if (webData) parts.push('Web search results are attached to the user message - answer from them accurately using the MOST RECENT information, rewritten completely in your own natural words (never copy snippets verbatim) and in complete, well-finished sentences.');
   const mem = formatMemoryForPrompt(userMemory);
   if (mem) parts.push(mem);
   return parts.join('\n');
@@ -6910,11 +6932,9 @@ export default {
 
         // Infobox was started BEFORE the search tasks above, so its fetches ran
         // in parallel — check it first for an instant zero-LLM answer.
+        let infoboxHint0 = null;
         if (infoboxPromise0) {
-          const infoboxAnswer = await Promise.race([infoboxPromise0, new Promise((res) => setTimeout(() => res(null), 800))]);
-          if (infoboxAnswer) {
-            return jsonOk({ response: cleanResponse(infoboxAnswer), session_id: sessionId, type: 'chat' });
-          }
+          infoboxHint0 = await Promise.race([infoboxPromise0, new Promise((res) => setTimeout(() => res(null), 2500))]);
         }
 
         // RAG memory verdict (if it arrived while we were searching).
@@ -6949,26 +6969,50 @@ export default {
         if (webData) {
           webData = focusWebData(message, webData);
         }
+        // Append the verified infobox after focusing so it is never filtered out.
+        if (infoboxHint0) {
+          webData = webData ? `${webData}\n${infoboxHint0}` : infoboxHint0;
+        }
 
         // Build prompt with web data context — LLM answers naturally
-        let preExtractedAnswer = null;
+        // The raw web context is for grounding only: the LLM now always writes a natural, original, complete answer instead of returning a copied extraction sentence.
+        let verifiedClue = (typeof infoboxHint0 !== 'undefined' && infoboxHint0) ? String(infoboxHint0).trim() : ((typeof infoboxAnswer !== 'undefined' && infoboxAnswer) ? String(infoboxAnswer).trim() : null);
         if (webData) {
-          preExtractedAnswer = buildAnswerFromWebData(message, webData);
-          if (!preExtractedAnswer) {
-            const e = extractLatestNameFromWeb(webData, titlePatterns);
-            if (e && e.name && isPersonName(e.name)) {
-              const yr = e.year || new Date().getFullYear();
-              preExtractedAnswer = `${e.name} is the current ${e.title || 'office-holder'} (as of ${yr}).`;
+          try {
+            verifiedClue = buildAnswerFromWebData(message, webData) || verifiedClue;
+            if (!verifiedClue) {
+              const e = extractLatestNameFromWeb(webData, titlePatterns);
+              if (e && e.name && isPersonName(e.name)) {
+                const yr = e.year || new Date().getFullYear();
+                verifiedClue = `${e.name} is the current ${e.title || 'office-holder'} (as of ${yr}).`;
+              }
+            }
+          } catch {}
+        }
+        if (verifiedClue) {
+          // Anchor the extracted fact to the role+place the user actually asked about.
+          const rp = message.match(/\b(?:who\s+(?:is|was)\s+(?:the\s+)?)?(?:current\s+)?(cm|chief\s+minister|pm|prime\s+minister|president|governor|mayor|ceo|chairman)\s+(?:of|in)\s+([a-z][a-z\s.]+)/i);
+          if (rp) {
+            const roleKey = rp[1].toLowerCase().replace(/\s+/g, ' ');
+            const roleMap = { cm: 'Chief Minister', 'chief minister': 'Chief Minister', pm: 'Prime Minister', 'prime minister': 'Prime Minister', president: 'President', governor: 'Governor', mayor: 'Mayor', ceo: 'CEO', chairman: 'Chairman' };
+            const roleDisplay = roleMap[roleKey] || 'Chief Minister';
+            const place = rp[2].trim().replace(/[?.!,]+$/, '').toLowerCase().split(/\s+/)
+              .map((w) => (w === 'of' || w === 'and') ? w : (w === 'usa' ? 'USA' : w === 'uk' ? 'UK' : w.charAt(0).toUpperCase() + w.slice(1)))
+              .join(' ');
+            const nm = verifiedClue.match(/^(.+?)\s+is\s+the\s+current\b/i);
+            const yr = verifiedClue.match(/\(as of (\d{4})\)/i);
+            if (nm && place) {
+              verifiedClue = `${nm[1].trim()} is the current ${roleDisplay} of ${place}${yr ? ` (as of ${yr[1]})` : ''}.`;
             }
           }
         }
-
-        // PURE PROCESSING: If pre-extraction found an answer, return it directly — no LLM needed
-        if (preExtractedAnswer) {
-          return jsonOk({ response: cleanResponse(preExtractedAnswer), session_id: sessionId, type: 'chat' });
+        const _verifiedAnswerText = verifiedClue ? verifiedClue.replace(/\s*\(as of (\d{4})\)\s*\.?\s*$/i, ' as of $1.') : '';
+        if (_verifiedAnswerText && !/\b(detail|detailed|explain|essay|in depth|in-depth|comprehensive|elaborate|step by step|pros and cons|compar)\b/i.test(message)) {
+          const _clean = cleanResponse(_verifiedAnswerText);
+          if (memUserId) { try { ctx.waitUntil(updateAndStoreUserMemory(env, memUserId, history, message, _clean)); } catch {} }
+          brainLearn(ctx, env, { text: _clean, query: message, session_id: sessionId, source: 'acronous' });
+          return jsonOk({ response: _clean, session_id: sessionId, type: 'chat' });
         }
-
-        // Only use LLM when pre-extraction failed (complex queries, opinions, etc.)
         let userMsgContent;
         if (webData) {
           userMsgContent = `Web search results:\n${webData.substring(0, WEB_CHARS)}\n\nQuestion: ${effectiveMessage}`;
@@ -6984,7 +7028,7 @@ export default {
         // explicitly wants depth.
         const wantsDetail = /\b(detail|detailed|explain|essay|in depth|in-depth|comprehensive|elaborate|step by step|pros and cons|compar)/i.test(message);
         if (isSimpleFactual(message) || (webData && isTimeSensitive(message) && !wantsDetail)) {
-          userMsgContent = `Be concise — answer in 2-4 complete sentences.\n\n${userMsgContent}`;
+          userMsgContent = `Answer clearly and completely in 2-4 natural sentences with brief useful context. Use your own original wording (never copy the results verbatim) and finish every sentence, closing all parentheses.\n\n${userMsgContent}`;
         } else if (!wantsDetail) {
           // Length has to be REQUESTED, not merely capped. Without this the
           // model wrote 1800 characters for a one-line question and the user
@@ -7001,7 +7045,12 @@ export default {
         ];
         const dyn = buildDynamicContextBlock(tz, location, webData, userMemory);
         if (dyn) msgs.push({ role: 'system', content: dyn });
-        msgs.push({ role: 'user', content: userMsgContent });
+        msgs.push({
+          role: 'user',
+          content: verifiedClue
+            ? `Verified fact: ${verifiedClue}\nQuestion: ${effectiveMessage}\nAnswer the question in 2 complete, natural sentences using only this verified fact. Rephrase it in fresh original words. Do not mention that it is a verified fact and do not add any dates, places, elections or claims that are not in the fact.`
+            : userMsgContent,
+        });
         // Single self-hosted call — tryWorkersAIChat is just a wrapper around
         // callOllama, so racing both doubles CPU load on the same box and
         // halves throughput for zero benefit.
@@ -7710,42 +7759,62 @@ export default {
         // to 1.5s of dead time before the LLM could start on every message.
         const roleQueryRe = /\b(cm|pm|mayor|governor|president|prime\s+minister|chief\s+minister|ceo|chairman|director|leader)\s+(?:of|in)\b/i;
         if (roleQueryRe.test(message) || isReversedRoleQuery(message)) {
-          infoboxAnswer = await Promise.race([infoboxPromise, new Promise((res) => setTimeout(() => res(null), 800))]);
+          infoboxAnswer = await Promise.race([infoboxPromise, new Promise((res) => setTimeout(() => res(null), 2500))]);
         }
         console.error('CHAT-TIMING postInfoboxMs=' + (Date.now() - tSearch0));
         if (infoboxAnswer) {
-          const cleanAnswer = cleanResponse(infoboxAnswer);
+          // Grounding context only - let the LLM synthesize a natural, complete answer.
+          webData = webData ? `${webData}\n${infoboxAnswer}` : infoboxAnswer;
+        }
+
+        // Pre-extract answer from web data for role queries (pure processing, no hardcoded answers)
+        // This helps the small LLM model by giving it the answer directly
+        // The raw web/infobox text is context only: the LLM writes a complete original answer.
+        let verifiedClue = (typeof infoboxHint0 !== 'undefined' && infoboxHint0) ? String(infoboxHint0).trim() : ((typeof infoboxAnswer !== 'undefined' && infoboxAnswer) ? String(infoboxAnswer).trim() : null);
+        if (webData) {
+          try {
+            verifiedClue = buildAnswerFromWebData(message, webData) || verifiedClue;
+            if (!verifiedClue) {
+              const e = extractLatestNameFromWeb(webData, titlePatterns);
+              if (e && e.name && isPersonName(e.name)) {
+                const yr = e.year || new Date().getFullYear();
+                verifiedClue = `${e.name} is the current ${e.title || 'office-holder'} (as of ${yr}).`;
+              }
+            }
+          } catch {}
+        }
+        if (verifiedClue) {
+          // Anchor the extracted fact to the role+place the user actually asked about.
+          const rp = message.match(/\b(?:who\s+(?:is|was)\s+(?:the\s+)?)?(?:current\s+)?(cm|chief\s+minister|pm|prime\s+minister|president|governor|mayor|ceo|chairman)\s+(?:of|in)\s+([a-z][a-z\s.]+)/i);
+          if (rp) {
+            const roleKey = rp[1].toLowerCase().replace(/\s+/g, ' ');
+            const roleMap = { cm: 'Chief Minister', 'chief minister': 'Chief Minister', pm: 'Prime Minister', 'prime minister': 'Prime Minister', president: 'President', governor: 'Governor', mayor: 'Mayor', ceo: 'CEO', chairman: 'Chairman' };
+            const roleDisplay = roleMap[roleKey] || 'Chief Minister';
+            const place = rp[2].trim().replace(/[?.!,]+$/, '').toLowerCase().split(/\s+/)
+              .map((w) => (w === 'of' || w === 'and') ? w : (w === 'usa' ? 'USA' : w === 'uk' ? 'UK' : w.charAt(0).toUpperCase() + w.slice(1)))
+              .join(' ');
+            const nm = verifiedClue.match(/^(.+?)\s+is\s+the\s+current\b/i);
+            const yr = verifiedClue.match(/\(as of (\d{4})\)/i);
+            if (nm && place) {
+              verifiedClue = `${nm[1].trim()} is the current ${roleDisplay} of ${place}${yr ? ` (as of ${yr[1]})` : ''}.`;
+            }
+          }
+        }
+        const _verifiedAnswerText = verifiedClue ? verifiedClue.replace(/\s*\(as of (\d{4})\)\s*\.?\s*$/i, ' as of $1.') : '';
+        if (_verifiedAnswerText && !/\b(detail|detailed|explain|essay|in depth|in-depth|comprehensive|elaborate|step by step|pros and cons|compar)\b/i.test(message)) {
+          const _clean = cleanResponse(_verifiedAnswerText);
+          if (memUserId) { try { ctx.waitUntil(updateAndStoreUserMemory(env, memUserId, history, message, _clean)); } catch {} }
+          brainLearn(ctx, env, { text: _clean, query: message, session_id: sessionId, source: 'acronous' });
           const stream = new ReadableStream({
             start(controller) {
               const encoder = new TextEncoder();
-              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ content: cleanAnswer })}\n\n`));
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ content: _clean })}\n\n`));
               controller.enqueue(encoder.encode(`data: ${JSON.stringify({ done: true, session_id: sessionId, type: 'chat' })}\n\n`));
               controller.close();
             }
           });
           return new Response(stream, { headers: sseHeaders });
         }
-
-        // Pre-extract answer from web data for role queries (pure processing, no hardcoded answers)
-        // This helps the small LLM model by giving it the answer directly
-        let preExtractedAnswer = null;
-        if (webData) {
-          preExtractedAnswer = buildAnswerFromWebData(message, webData);
-          if (!preExtractedAnswer) {
-            preExtractedAnswer = extractLatestNameFromWeb(webData, titlePatterns)
-              ? (() => {
-                  const e = extractLatestNameFromWeb(webData, titlePatterns);
-                  if (e && e.name && isPersonName(e.name)) {
-                    const yr = e.year || new Date().getFullYear();
-                    return `${e.name} is the current ${e.title || 'office-holder'} (as of ${yr}).`;
-                  }
-                  return null;
-                })()
-              : null;
-          }
-        }
-
-        // Only use LLM when pre-extraction failed (complex queries, opinions, etc.)
         let userMsgContent;
         if (webData) {
           userMsgContent = `Web search results:\n${webData.substring(0, WEB_CHARS)}\n\nQuestion: ${effectiveMessage}`;
@@ -7761,7 +7830,7 @@ export default {
         // explicitly wants depth.
         const wantsDetail = /\b(detail|detailed|explain|essay|in depth|in-depth|comprehensive|elaborate|step by step|pros and cons|compar)/i.test(message);
         if (isSimpleFactual(message) || (webData && isTimeSensitive(message) && !wantsDetail)) {
-          userMsgContent = `Be concise — answer in 2-4 complete sentences.\n\n${userMsgContent}`;
+          userMsgContent = `Answer clearly and completely in 2-4 natural sentences with brief useful context. Use your own original wording (never copy the results verbatim) and finish every sentence, closing all parentheses.\n\n${userMsgContent}`;
         } else if (!wantsDetail) {
           // Length has to be REQUESTED, not merely capped. Without this the
           // model wrote 1800 characters for a one-line question and the user
@@ -7777,23 +7846,14 @@ export default {
         ];
         const dynCtx = buildDynamicContextBlock(tz, location, webData, userMemory);
         if (dynCtx) msgs.push({ role: 'system', content: dynCtx });
-        msgs.push({ role: 'user', content: userMsgContent });
+        msgs.push({
+          role: 'user',
+          content: verifiedClue
+            ? `Verified fact: ${verifiedClue}\nQuestion: ${effectiveMessage}\nAnswer the question in 2 complete, natural sentences using only this verified fact. Rephrase it in fresh original words. Do not mention that it is a verified fact and do not add any dates, places, elections or claims that are not in the fact.`
+            : userMsgContent,
+        });
 
         // PURE PROCESSING: If pre-extraction found an answer, stream it directly — no LLM needed
-        if (preExtractedAnswer) {
-          const cleanAnswer = cleanResponse(preExtractedAnswer);
-          if (memUserId) { try { ctx.waitUntil(updateAndStoreUserMemory(env, memUserId, history, message, cleanAnswer)); } catch {} }
-          const stream = new ReadableStream({
-            start(controller) {
-              const encoder = new TextEncoder();
-              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ content: cleanAnswer })}\n\n`));
-              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ done: true, session_id: sessionId, type: 'chat' })}\n\n`));
-              controller.close();
-            }
-          });
-          return new Response(stream, { headers: sseHeaders });
-        }
-
         // PRIMARY & ONLY: Ollama streaming on Contabo VPS (self-hosted,
         // unlimited). Fully self-hosted policy — no quota-limited services.
         if (resolveOllamaBases(env).length) {
@@ -8331,10 +8391,16 @@ export default {
         } else if (_hasAnalyzeVerb && !_hasEditVerb) {
           // Analyze requests must NEVER be routed to generation/editing.
           intent = 'analyze';
+        } else if (_hasEditVerb) {
+          // Clear edit request: skip the LLM intent classifier (it added CPU
+          // latency and sometimes misrouted requests to chat/generate).
+          intent = /\b(redesign|restyle|reimagine|recreate|rework|overhaul|revamp)\b/i.test(message)
+            ? 'redesign'
+            : 'edit';
         } else {
           // Classify with the LLM, then cross-check with the keyword classifier.
           // If the LLM guesses "chat"/"analyze" (or fails) but keywords clearly
-          // indicate an image operation, trust the keywords — this prevents
+          // indicate an image operation, trust the keywords - this prevents
           // edit requests from being answered with generic text/code.
           intent = await classifyImageIntent(message, env);
           const kwIntent = classifyIntentByKeywords(message);

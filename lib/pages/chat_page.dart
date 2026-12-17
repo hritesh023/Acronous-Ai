@@ -29,7 +29,6 @@ class ChatPage extends StatefulWidget {
 class _ChatPageState extends State<ChatPage> {
   bool _sidebarOpen = false;
   final _scrollController = ScrollController();
-  bool _autoScroll = true;
   List<Suggestion> _suggestions = [];
 
   @override
@@ -43,22 +42,11 @@ class _ChatPageState extends State<ChatPage> {
       }
     });
     widget.authProvider.addListener(_onAuthChanged);
-    _scrollController.addListener(_onScroll);
-  }
-
-  void _onScroll() {
-    if (!_scrollController.hasClients) return;
-    final pos = _scrollController.position;
-    final atBottom = pos.pixels >= pos.maxScrollExtent - 80;
-    if (atBottom != _autoScroll) {
-      setState(() => _autoScroll = atBottom);
-    }
   }
 
   @override
   void dispose() {
     widget.authProvider.removeListener(_onAuthChanged);
-    _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     super.dispose();
   }
@@ -115,15 +103,9 @@ class _ChatPageState extends State<ChatPage> {
                   child: Consumer<ChatProvider>(
                     builder: (context, chat, _) {
                       final msgs = chat.currentMessages;
-                      WidgetsBinding.instance.addPostFrameCallback((_) {
-                        if (_scrollController.hasClients && _autoScroll) {
-                          _scrollController.animateTo(
-                            _scrollController.position.maxScrollExtent,
-                            duration: const Duration(milliseconds: 200),
-                            curve: Curves.easeOut,
-                          );
-                        }
-                      });
+                      // Auto-scroll intentionally removed: it fought the user's
+                      // manual scroll position and snapped back to the bottom
+                      // while reading older messages.
                       return msgs.isEmpty
                           ? _buildWelcomeScreen(context)
                           : _buildMessagesList(context, msgs, chat);
@@ -317,16 +299,6 @@ class _ChatPageState extends State<ChatPage> {
         (m) => m.role == 'assistant' && m.isStreaming,
       );
       final showFallbackSlot = chat.isLoading && !hasLiveBubble;
-      // Fallback label thinks about THIS question too: derive the subject
-      // from the latest user message instead of a hardcoded line.
-      String? fallbackSubject;
-      for (var i = messages.length - 1; i >= 0; i--) {
-        final m = messages[i];
-        if (m.role == 'user' && m.content.trim().isNotEmpty) {
-          fallbackSubject = ChatProvider.querySubject(m.content);
-          break;
-        }
-      }
       return ListView.builder(
         key: const ValueKey('messages_list'),
         controller: _scrollController,
@@ -334,20 +306,12 @@ class _ChatPageState extends State<ChatPage> {
         itemCount: messages.length + (showFallbackSlot ? 1 : 0),
         itemBuilder: (context, index) {
           if (showFallbackSlot && index == messages.length) {
-            final subject = fallbackSubject;
             return Padding(
               padding: const EdgeInsets.all(12),
               child: Row(
                 children: [
                   Flexible(
-                    child: _TypingIndicator(
-                      isTakingLong: chat.isTakingLong,
-                      label: subject == null
-                          ? null
-                          : chat.isTakingLong
-                              ? 'Still working on $subject'
-                              : 'Thinking about $subject…',
-                    ),
+                    child: _TypingIndicator(isTakingLong: chat.isTakingLong),
                   ),
                 ],
               ),
@@ -472,11 +436,7 @@ class _ChatPageState extends State<ChatPage> {
 class _TypingIndicator extends StatefulWidget {
   final bool isTakingLong;
 
-  /// Optional query-aware override (e.g. 'Thinking about "photosynthesis"…').
-  /// When null the bubble falls back to its default honest phases.
-  final String? label;
-
-  const _TypingIndicator({this.isTakingLong = false, this.label});
+  const _TypingIndicator({this.isTakingLong = false});
 
   @override
   State<_TypingIndicator> createState() => _TypingIndicatorState();
@@ -486,9 +446,15 @@ class _TypingIndicatorState extends State<_TypingIndicator> {
   @override
   Widget build(BuildContext context) {
     return AiLoadingBubble(
-      label:
-          widget.label ??
-          (widget.isTakingLong ? 'Still working on it' : 'Thinking'),
+      label: widget.isTakingLong
+          ? 'Still putting the answer together — thanks for waiting…'
+          : 'Let me think this through…',
+      phases: const [
+        'Let me think this through…',
+        'Gathering my thoughts…',
+        'Writing a clear, thoughtful answer…',
+      ],
     );
   }
 }
+

@@ -69,10 +69,9 @@ class ChatMessage {
   /// Transient skeleton style: 'image' | 'video' | 'file' | 'edit'.
   String progressKind;
 
-  /// Transient query-aware loading phases cycled by the loading bubble while
-  /// this message is streaming, e.g. ['Thinking about "photosynthesis"…',
-  /// 'Gathering context…', 'Writing the answer…']. Never persisted; when
-  /// empty the bubble falls back to its default honest phases.
+  /// Natural loading phases cycled by the loading bubble while this message
+  /// is streaming (e.g. 'Let me think this through…', 'Writing a clear,
+  /// thoughtful answer…'). Never echoes the user's prompt. Never persisted.
   List<String> progressPhases;
 
   ChatMessage({

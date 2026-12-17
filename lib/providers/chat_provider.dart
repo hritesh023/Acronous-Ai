@@ -69,6 +69,45 @@ class ChatProvider extends ChangeNotifier {
   static bool userAskedAboutThirdParty(String userText) =>
       _thirdPartyTopicPattern.hasMatch(userText);
 
+  static String _fixDanglingPunctuation(String text) {
+    if (text.isEmpty) return text;
+    final blocks = <String>[];
+    var t = text.replaceAllMapped(RegExp(r'```[\s\S]*?```'), (m) {
+      blocks.add(m.group(0)!);
+      return '\u0000CB${blocks.length - 1}\u0000';
+    });
+    t = t.replaceAll(RegExp(r'[ \t]+$', multiLine: true), '');
+    // Drop dangling opening brackets / punctuation-only tails like "(" or "(."
+    t = t.replaceAll(RegExp(r'\s*[\(\[\{]\s*[.,;:!?]*\s*$'), '');
+    // Drop dangling comma / semicolon / colon / dash
+    t = t.replaceAll(RegExp(r'\s*[,;:\-\u2013\u2014]+\s*$'), '');
+    // Balance unmatched brackets: remove the dangling tail after the last opener
+    for (final pair in const [['(', ')'], ['[', ']'], ['{', '}']]) {
+      var depth = 0;
+      var lastOpen = -1;
+      for (var i = 0; i < t.length; i++) {
+        if (t[i] == pair[0]) {
+          depth++;
+          lastOpen = i;
+        } else if (t[i] == pair[1] && depth > 0) {
+          depth--;
+        }
+      }
+      if (depth > 0 && lastOpen >= 0) {
+        t = t.substring(0, lastOpen).trimRight();
+      }
+    }
+    t = t.replaceAll(RegExp(r'[ \t]+'), ' ').trim();
+    if (t.isNotEmpty && !RegExp(r"""[.!?…"')\]}:\u0000]$""").hasMatch(t)) {
+      t = '$t.';
+    }
+    t = t.replaceAllMapped(RegExp('\u0000CB(\\d+)\u0000'), (m) {
+      final i = int.tryParse(m.group(1)!);
+      return (i != null && i < blocks.length) ? blocks[i] : '';
+    });
+    return t;
+  }
+
   static String _sanitizeAssistantText(String text, {bool allowThirdParty = false}) {
     if (text.trim().isEmpty) return '';
     // PROTECT fenced code blocks — their contents (indentation, brackets,
@@ -144,6 +183,8 @@ class ChatProvider extends ChangeNotifier {
       final i = int.tryParse(m.group(1)!);
       return (i != null && i < codeBlocks.length) ? codeBlocks[i] : '';
     });
+    // Never finish with dangling/unbalanced punctuation (e.g. "(." or "(").
+    cleaned = _fixDanglingPunctuation(cleaned);
     // Line-by-line cleanup as well
     final lines = cleaned.split('\n');
     final filtered = lines.where((line) {
@@ -517,14 +558,15 @@ class ChatProvider extends ChangeNotifier {
     return '\u201c$s\u201d';
   }
 
-  /// Query-oriented loading phases for a plain text reply: every stage
-  /// names what the user asked about. Honest stage names, personal subject.
+  /// Natural, human-style loading phases for a plain text reply.
+  /// Deliberately never echoes the user's question back at them - the bubble
+  /// should feel like a thoughtful person working on the answer.
   static List<String> chatLoadingPhases(String text) {
-    final subject = querySubject(text);
-    return [
-      'Thinking about $subject…',
-      'Gathering context for $subject…',
-      'Writing the answer…',
+    return const [
+      'Let me think this through…',
+      'Gathering my thoughts…',
+      'Working out the details…',
+      'Writing a clear, thoughtful answer…',
     ];
   }
 
@@ -2218,7 +2260,11 @@ class ChatProvider extends ChangeNotifier {
     // content starts flowing the label clears and live text takes over.
     // Phases come from the placeholder message itself (query-aware), with
     // the generic trio as fallback.
-    const defaultPhases = ['Thinking…', 'Recalling memory…', 'Writing…'];
+    const defaultPhases = [
+      'Let me think this through…',
+      'Gathering my thoughts…',
+      'Writing a clear, thoughtful answer…',
+    ];
     var chatPhaseIdx = 0;
     void flushStreamingText() {
       // Sanitize live to prevent backend-detail leaks in the streaming bubble

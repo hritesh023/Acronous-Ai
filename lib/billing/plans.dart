@@ -21,7 +21,7 @@ class AiPlan {
 
 const List<AiPlan> acronousAiPlans = [
   AiPlan(id: 'ai_free', label: 'Free', priceInr: 0, tagline: 'Try Acronous', features: [
-    'Everyday chat allowance', 'Basic web search', 'Basic memory',
+    'Unlimited chats', '10 images per day', 'Basic web search', 'Basic memory',
   ]),
   AiPlan(id: 'ai_starter_monthly', label: 'Starter', priceInr: 149, tagline: 'Everyday AI', features: [
     'High everyday chat allowance', 'File analysis', 'Image generation',

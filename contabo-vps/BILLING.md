@@ -6,7 +6,7 @@ $500/mo always-on GPU before revenue = death for an indie dev. $41 (~₹3,400)
 **one-time** works if costs scale with revenue instead of time:
 
 - **Free users cost you $0.** They run on Contabo VPS CPU + Cloudflare free
-  tier, capped at 20 chats / 3 images / 1 video per day. Worst case a free user
+  tier, unlimited chats / 10 images / 1 video per day. Worst case a free user
   costs ~$0.005/day in electricity you don't pay for (it's Contabo's free tier).
 - **GPU spend happens only for Pro users** (`GPU_PRO_ONLY=true`). No Pro users
   → $0 GPU bill. Each ₹299 subscriber covers ~1,500 GPU chats or ~30 GPU images
@@ -51,7 +51,7 @@ $500/mo always-on GPU before revenue = death for an indie dev. $41 (~₹3,400)
   `CF-Connecting-IP` (`ip:<x>`), else shared `anon`. Anonymous users MUST sign
   in to buy Pro (order/verify return 401 otherwise) — this is also your
   signup funnel.
-- Caps: `FREE_CHAT_PER_DAY=20`, `FREE_IMAGE_PER_DAY=3`, `FREE_VIDEO_PER_DAY=1`
+- Caps: `FREE_CHAT_PER_DAY=unlimited`, `FREE_IMAGE_PER_DAY=10`, `FREE_VIDEO_PER_DAY=1`
   (wrangler vars). Counters in USER_MEMORY KV: `usage:<day>:<kind>:<id>`,
   3-day TTL. Hot path = 1 KV read; increment via `ctx.waitUntil` (never blocks).
 - Over-quota → HTTP 402 `{type:'paywall', kind, used, limit, plan,

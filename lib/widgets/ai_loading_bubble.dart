@@ -23,7 +23,7 @@ class AiLoadingBubble extends StatefulWidget {
 
   const AiLoadingBubble({
     super.key,
-    this.label = 'Thinking',
+    this.label = 'Let me think this through…',
     this.phases,
     this.initialPhase = 0,
     this.phaseInterval = const Duration(milliseconds: 2400),
@@ -46,8 +46,16 @@ class _AiLoadingBubbleState extends State<AiLoadingBubble>
   List<String> get _phases =>
       widget.phases ??
       (widget.label.isEmpty
-          ? const ['Thinking', 'Recalling memory', 'Writing']
-          : [widget.label, 'Recalling memory', 'Writing']);
+          ? const [
+              'Let me think this through…',
+              'Gathering my thoughts…',
+              'Writing a clear, thoughtful answer…',
+            ]
+          : [
+              widget.label,
+              'Gathering my thoughts…',
+              'Writing a clear, thoughtful answer…',
+            ]);
 
   String get _honestLabel {
     final base = _phases[_phase.clamp(0, _phases.length - 1)];

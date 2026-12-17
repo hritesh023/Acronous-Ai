@@ -8,7 +8,7 @@
 - Payments exception: Razorpay (orders + HMAC verify) is allowed — it's billing, not a model service. Keys via secrets only (`RAZORPAY_KEY_SECRET`), never in code.
 
 ## Billing / paywall (Razorpay + KV quotas — do not regress)
-- Free caps (vars): `FREE_CHAT_PER_DAY=20`, `FREE_IMAGE_PER_DAY=3`, `FREE_VIDEO_PER_DAY=1`. Counters in USER_MEMORY KV (`usage:<day>:<kind>:<id>`, 3-day TTL); Pro flag `pro:<id>` (`{until,...}`, 45-day TTL). Identity = JWT sub → `u:<id>`, else `CF-Connecting-IP` → `ip:<x>`, else shared `anon`.
+- Free caps (vars): `FREE_CHAT_PER_DAY=unlimited` (unlimited chats, limit -1), `FREE_IMAGE_PER_DAY=10`, `FREE_VIDEO_PER_DAY=1`. Counters in USER_MEMORY KV (`usage:<day>:<kind>:<id>`, 3-day TTL); Pro flag `pro:<id>` (`{until,...}`, 45-day TTL). Identity = JWT sub → `u:<id>`, else `CF-Connecting-IP` → `ip:<x>`, else shared `anon`.
 - **Auth**: `getUserIdFromRequest` reads `Authorization: Bearer` header first, then falls back to `acronous_token` cookie (HttpOnly web sessions). Both paths decode the JWT payload for `sub`/`user_id`/`email`.
 - **Tiered quotas**: `TIER_QUOTAS` maps each paid plan to daily allowances (chat/image/video/files). Free tier uses env caps. Paid tiers are never unlimited — Ultra is very high but finite. `activeAiPlan()` resolves the user's plan (direct sub, bundle, or legacy pro). `tierLimitFor(planId, kind, env)` returns the effective limit.
 - `checkQuota(env, ctx, kind)` = 1 KV read hot path, increment via `ctx.waitUntil`. Over-quota → HTTP 402 `{type:'paywall',...}` via `paywallResponse` (includes `upgrade_url`, `product`, `tier_limits`). Enforced in: `/v1/chat`, `/v1/chat/stream`, `/v1/image/generate|edit|ultra-edit|smart-edit`, `/v1/video/generate`.

@@ -47,6 +47,8 @@ try:
     from diffusers import (
         StableDiffusionPipeline,
         StableDiffusionImg2ImgPipeline,
+        StableDiffusionInpaintPipeline,
+        LCMScheduler,
         DPMSolverMultistepScheduler,
     )
     HAS_DIFFUSERS = True
@@ -465,6 +467,101 @@ def create_upper_body_mask(image: Image.Image) -> Image.Image:
     return Image.fromarray(combined).filter(ImageFilter.GaussianBlur(radius=4))
 
 
+def _skin_protection_mask(image: Image.Image):
+    """Locate face + neck skin so garment editing never paints over it.
+
+    Uses a YCrCb skin-colour connected component anchored to the upper-centre
+    of the portrait. Returns (skin_mask_uint8, neckline_y, face_bbox_or_None).
+    The bottom of the central neck skin is the real neckline, which is far more
+    reliable than the old fixed 32%-of-frame guess (that guess left the entire
+    face inside the clothing mask and caused the destroyed-face edits).
+    """
+    w, h = image.size
+    arr = np.asarray(image.convert("RGB"))
+    try:
+        import cv2
+        ycrcb = cv2.cvtColor(arr, cv2.COLOR_RGB2YCrCb)
+        Y, Cr, Cb = ycrcb[:, :, 0], ycrcb[:, :, 1], ycrcb[:, :, 2]
+        skin = ((Cr >= 135) & (Cr <= 178) & (Cb >= 78) & (Cb <= 130) & (Y >= 35)).astype(np.uint8)
+        skin = cv2.morphologyEx(skin * 255, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        skin = cv2.morphologyEx(skin, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        num, labels, stats, cents = cv2.connectedComponentsWithStats((skin > 0).astype(np.uint8), 8)
+        best, best_area = None, 0
+        for i in range(1, num):
+            x, y, bw, bh, area = stats[i]
+            cx, cy = cents[i]
+            if area > best_area and w * 0.16 < cx < w * 0.84 and cy < h * 0.82 and bh > h * 0.10:
+                best, best_area = i, area
+        if best is not None:
+            comp = (labels == best).astype(np.uint8) * 255
+            ys, xs = np.where(comp > 0)
+            cx = int(xs.mean())
+            half = max(3, int((xs.max() - xs.min()) * 0.12))
+            col = comp[:, max(0, cx - half):min(w, cx + half)]
+            rows = np.where(col.max(axis=1) > 0)[0]
+            neck_y = int(rows.max()) if len(rows) else int(ys.max())
+            skin_mask = cv2.dilate(comp, np.ones((5, 5), np.uint8))
+            return skin_mask, neck_y, (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
+    except Exception as e:
+        logging.warning(f"skin mask failed: {e}")
+    # Fallback: proportional face/neck ellipse at the upper centre.
+    m = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(m).ellipse([int(w * 0.26), int(h * 0.04), int(w * 0.74), int(h * 0.58)], fill=255)
+    return np.array(m), int(h * 0.62), None
+
+
+def _garment_swap_mask(image: Image.Image) -> Image.Image:
+    """Precise clothing region for generative garment swaps.
+
+    Person silhouette below the REAL neckline minus the face/neck skin region;
+    extended ~13% of frame height above the neckline so collars and shoulder
+    seams are replaced too (the old mask left a strip of the old t-shirt around
+    the collar). Face, hair and neck pixels are protected and never regenerated.
+    """
+    w, h = image.size
+    skin_mask, neck_y, _bbox = _skin_protection_mask(image)
+    try:
+        import cv2
+        person = segment_person(image) or segment_foreground(image)
+        person_arr = np.array(person.convert("L")) if person is not None else None
+        y0 = max(0, neck_y - int(h * 0.13))
+        band = np.zeros((h, w), dtype=bool)
+        band[y0:, :] = True
+        mask = np.zeros((h, w), dtype=np.uint8)
+        if person_arr is not None:
+            probe0 = min(h - 1, neck_y + int(h * 0.06))
+            probe1 = max(probe0 + 1, int(h * 0.90))
+            coverage = float((person_arr[probe0:probe1, :] > 100).mean()) if probe0 < probe1 else 0.0
+            if coverage >= 0.35:
+                mask[band & (person_arr > 100)] = 255
+            if float((mask > 0).mean()) < 0.06:
+                mask[band] = 255
+        else:
+            mask[band] = 255
+        mask[skin_mask > 0] = 0
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+        mask[~band] = 0
+        mask[skin_mask > 0] = 0
+        # Keep the main connected garment block (drop stray side blobs).
+        num, labels, stats, _ = cv2.connectedComponentsWithStats((mask > 0).astype(np.uint8), 8)
+        if num > 1:
+            areas = [(int(stats[i, cv2.CC_STAT_AREA]), i) for i in range(1, num)]
+            main_i = max(areas)[1]
+            mask = np.where(labels == main_i, 255, 0).astype(np.uint8)
+        # Fallback if segmentation collapsed to almost nothing.
+        if float((mask > 128).mean()) < 0.025:
+            mask = np.where(band & (skin_mask == 0), 255, 0).astype(np.uint8)
+        return Image.fromarray(mask).filter(ImageFilter.GaussianBlur(2))
+    except Exception as e:
+        logging.warning(f"garment mask failed, using band fallback: {e}")
+        y0 = max(0, neck_y - int(h * 0.13))
+        mask = np.zeros((h, w), dtype=np.uint8)
+        mask[y0:, :] = 255
+        mask[skin_mask > 0] = 0
+        return Image.fromarray(mask).filter(ImageFilter.GaussianBlur(2))
+
+
 def _garment_region_mask(image: Image.Image, tgt: str) -> Image.Image:
     """Full-coverage clothing mask so the ENTIRE garment (e.g. a full-length
     dress) is recoloured — not just the upper body. Uses the person silhouette
@@ -493,13 +590,15 @@ def _garment_region_mask(image: Image.Image, tgt: str) -> Image.Image:
     # NEVER touch the face: hard-exclude the upper frame and the top of the
     # detected person so a garment swap can never paint over the user's face.
     m_arr = np.array(m)
-    m_arr[: int(h * 0.27), :] = 0
-    if person is not None:
-        pa = np.array(person.convert("L"))
-        ys = np.where(pa > 80)[0]
-        if len(ys):
-            head_bottom = int(ys.min() + (ys.max() - ys.min()) * 0.32)
-            m_arr[:head_bottom, :] = 0
+    # NEVER touch face/neck skin (skin-colour connected component) - the old
+    # proportional 32% cutoff included the face on close-up portraits.
+    try:
+        skin_mask, neck_y, _bbox = _skin_protection_mask(image)
+        m_arr[skin_mask > 0] = 0
+        if neck_y > int(h * 0.2):
+            m_arr[: max(0, neck_y - int(h * 0.13)), :] = 0
+    except Exception:
+        m_arr[: int(h * 0.27), :] = 0
     m = Image.fromarray(m_arr)
     return m.filter(ImageFilter.GaussianBlur(radius=5))
 
@@ -743,41 +842,28 @@ def _hair_region_mask(image: Image.Image) -> Image.Image:
 
 
 def _face_neck_protection_mask(image: Image.Image) -> Image.Image:
-    """Keep-region that must NEVER be touched by a garment swap: the face/head
-    PLUS a modest neck/shoulder band just below the chin.
-
-    Uses the real person silhouette to locate the head when available (rembg),
-    so the protection lines up with the actual subject rather than a fixed
-    proportional ellipse. Falls back to a centred portrait ellipse otherwise.
-    Extending slightly below the chin prevents SD from painting a 'ghost chin /
-    second face' just under the head when it regenerates the garment crop."""
+    """Keep-region that must NEVER be touched by a garment swap: face + neck skin,
+    located with the real skin-colour component (plus a feathered head zone)."""
     w, h = image.size
+    try:
+        skin_mask, neck_y, bbox = _skin_protection_mask(image)
+        if bbox is not None:
+            x0, y0, x1, y1 = bbox
+            # Expand a little for hair/ears/chin edges, stop at the neckline.
+            pad_x = max(4, int((x1 - x0) * 0.08))
+            m = Image.new("L", (w, h), 0)
+            ImageDraw.Draw(m).rectangle(
+                [max(0, x0 - pad_x), max(0, y0 - int(h * 0.10)),
+                 min(w, x1 + pad_x), min(h, neck_y + int(h * 0.01))],
+                fill=255,
+            )
+            base = np.array(m)
+            base = np.maximum(base, skin_mask)
+            return Image.fromarray(base).filter(ImageFilter.GaussianBlur(radius=4))
+    except Exception as e:
+        logging.warning(f"face/neck protection fallback: {e}")
     m = Image.new("L", (w, h), 0)
-    person = segment_person(image) or segment_foreground(image)
-    if person is not None:
-        pa = np.array(person.convert("L"))
-        ys, xs = np.where(pa > 80)
-        if len(ys) and len(xs):
-            top = int(ys.min())
-            bottom = int(ys.max())
-            head_h = max(8, int((bottom - top) * 0.40))
-            left = int(xs.min())
-            right = int(xs.max())
-            # Head zone: top of the person down ~40% of their height.
-            y0 = max(0, top - int((bottom - top) * 0.04))
-            y1 = min(h, top + head_h)
-            x0 = max(0, left - int((right - left) * 0.04))
-            x1 = min(w, right + int((right - left) * 0.04))
-            # Neck/shoulder band: a short region just below the head zone so the
-            # SD garment patch never reaches the chin / upper collar seam.
-            neck_band = int((bottom - top) * 0.09)
-            y1n = min(h, y1 + neck_band)
-            ImageDraw.Draw(m).rectangle([x0, y0, x1, y1n], fill=255)
-            return m.filter(ImageFilter.GaussianBlur(radius=7))
-    # Fallback: centred portrait ellipse covering the head + upper neck.
-    x0, x1 = int(w * 0.22), int(w * 0.78)
-    y0, y1 = int(h * 0.02), int(h * 0.42)
-    ImageDraw.Draw(m).ellipse([x0, y0, x1, y1], fill=255)
+    ImageDraw.Draw(m).ellipse([int(w * 0.22), int(h * 0.02), int(w * 0.78), int(h * 0.55)], fill=255)
     return m.filter(ImageFilter.GaussianBlur(radius=7))
 
 
@@ -1798,98 +1884,44 @@ def edit_image(image_bytes: bytes, prompt: str, precomputed_mask=None, edit_scop
         # word (e.g. "black suit") no longer forces a flat recolor — a different
         # garment type is always a real swap. Falls back to the deterministic
         # recolour+texture path when SD is unavailable.
+        # Garment swap (dress -> suit, shirt -> tuxedo, "black suit", ...).
+        # REAL local diffusion inpainting on the masked garment region only.
+        # The old flat-polygon suit painter destroyed faces and was removed:
+        # if inpainting fails we decline honestly instead of spoiling the photo.
         if cloth and (target_color is None or _garment_swap_intent(prompt)):
-            swap_prompt = _build_garment_swap_prompt(prompt, region, tgt)
-            # Protect the face/head AND the neck/shoulder band below the chin so it
-            # is NEVER touched by garment regeneration: carve the protection zone
-            # out of the garment mask. Neck protection (not just the face) stops SD
-            # from painting a 'ghost chin' just under the head when it regenerates
-            # the garment crop.
-            face_mask = _face_neck_protection_mask(image)
-            if face_mask is not None and mask is not None:
-                face_arr = np.array(face_mask.convert("L"))
-                mask_arr = np.array(mask.convert("L"))
-                # Zero out mask pixels where the face/neck is (protect it)
-                mask_arr = np.where(face_arr > 40, 0, mask_arr).astype(np.uint8)
-                mask = Image.fromarray(mask_arr)
-            # Formal suits are rendered by the deterministic two-piece painter below:
-            # sd-turbo's single denoise step can't regenerate a believable suit, and
-            # remapping colours onto the OLD garment would wash a "black suit" back
-            # to the original dress tone. Everything else tries real SD first, then
-            # falls back to the painter.
-            suit_word = re.search(
-                r"\b(black|charcoal|navy|dark|grey|gray|blue|brown)?\s*(tuxedo|tux|suit|blazer|formal|dinner\s+jacket|three-piece)\b",
-                p_lower,
-            )
-            formal_suit = bool(suit_word)
-            if suit_word:
-                tone_desc = f"{suit_word.group(1)} {suit_word.group(2)}" if suit_word.group(1) else suit_word.group(0)
-            else:
-                tone_desc = region or tgt or "outfit"
-            suit_tone = _garment_default_tone(tone_desc)
-            # Prefer REAL SD regeneration for ALL garment swaps INCLUDING formal
-            # suits: the deterministic painter draws flat polygons that read as
-            # "shaky/ugly" at photo resolution. sd-turbo single-step at LOW
-            # strength (0.35) regenerates fabric realistically while keeping pose.
-            if HAS_DIFFUSERS:
-                try:
-                    # Lower strength (0.35) so only the garment region regenerates
-                    # without pulling in face, hands, or background details. Higher
-                    # values smeared the fabric and bled into the neck/chin.
-                    sd = _apply_masked_sd_edit(image, mask, swap_prompt, style, strength=0.35, match_original=False, seam=20)
-                    if sd is not None:
-                        # Cross-verify: the edit must change the GARMENT region
-                        # significantly (not a faint ghost), AND the FACE must be
-                        # preserved (not altered by SD).
-                        score = _region_mean_diff(image, sd, mask)
-                        # Face preservation check: face region should be nearly identical.
-                        face_score = _region_mean_diff(image, sd, face_mask) if face_mask is not None else 0.0
-                        logging.info(f"garment_swap sd garment_score={score:.2f} face_score={face_score:.2f}")
-                        if score >= 4.0 and face_score < 1.5:
-                            # Hard identity guarantee even when the gate passes.
-                            result = _paste_original_face_back(image, sd, face_mask) if face_mask is not None else sd
-                            strategy = "garment_swap_sd"
-                            edited_bytes = img_to_bytes(result)
-                            mask_bytes = img_to_bytes(mask, "PNG")
-                            return {
-                                "edited": base64.b64encode(edited_bytes).decode(),
-                                "mask": base64.b64encode(mask_bytes).decode(),
-                                "strategy": strategy,
-                                "interpretation": info,
-                                "width": result.width,
-                                "height": result.height,
-                                "changed": True,
-                            }
-                except Exception as e:
-                    logging.warning(f"SD garment swap failed, using fallback: {e}")
-            # Deterministic painter (FALLBACK only when SD unavailable/failed):
-            # recolor the garment to the requested tone with real fabric texture and
-            # OPAQUE tailoring (no translucent overlay). `_garment_default_tone` is
-            # fed the exact garment word from the prompt so a "black suit" stays
-            # black and a "navy suit" stays navy.
-            rec = recolor_region(image, mask, suit_tone)
-            rec = apply_fabric_texture(rec, mask, tone_desc)
-            if formal_suit:
-                rec = _add_suit_details(rec, mask, suit_tone)
-            # Hard identity guarantee on the fallback path too.
+            swap_mask = _garment_swap_mask(image)
             try:
-                if face_mask is not None:
-                    rec = _paste_original_face_back(image, rec, face_mask)
-            except Exception:
-                pass
-            result = rec
-            strategy = "garment_swap"
-            edited_bytes = img_to_bytes(result)
-            mask_bytes = img_to_bytes(mask, "PNG")
-            return {
-                "edited": base64.b64encode(edited_bytes).decode(),
-                "mask": base64.b64encode(mask_bytes).decode(),
-                "strategy": strategy,
-                "interpretation": info,
-                "width": result.width,
-                "height": result.height,
-                "changed": True,
-            }
+                result = _inpaint_garment_swap(image, swap_mask, prompt, tgt)
+            except Exception as e:
+                logging.warning(f"garment inpaint failed: {e}")
+                result = None
+            if result is not None:
+                # Inpainting already leaves every unmasked pixel (face, neck,
+                # hair, background) pixel-identical; verify that on the skin
+                # mask instead of pasting a rectangular patch back over the
+                # freshly generated suit collar.
+                skin_arr, _neck_y, _bbox = _skin_protection_mask(image)
+                face_mask = Image.fromarray(skin_arr)
+                face_score = _region_mean_diff(image, result, face_mask)
+                garment_score = _region_mean_diff(image, result, swap_mask)
+                logging.info(f"garment_swap_inpaint garment_score={garment_score:.2f} face_score={face_score:.2f}")
+                if garment_score >= 3.0 and face_score < 1.5:
+                    guard_edited(image, result, prompt, swap_mask)
+                    edited_bytes = img_to_bytes(result)
+                    mask_bytes = img_to_bytes(swap_mask, "PNG")
+                    return {
+                        "edited": base64.b64encode(edited_bytes).decode(),
+                        "mask": base64.b64encode(mask_bytes).decode(),
+                        "strategy": "garment_swap_inpaint",
+                        "interpretation": info,
+                        "width": result.width,
+                        "height": result.height,
+                        "changed": True,
+                    }
+            raise HTTPException(
+                422,
+                f"Couldn't replace that garment with '{prompt}' right now. Please try again in a moment.",
+            )
 
         # ── Generic region recolor with a named colour (safety net) ──
         if target_color is not None:
@@ -2682,6 +2714,7 @@ async def capabilities():
         "voice_tts": HAS_EDGE_TTS,
         "voice_edit": HAS_PYDUB,
         "image_gen": True,
+        "garment_inpaint": HAS_DIFFUSERS,
         "video_narration": HAS_EDGE_TTS,
     }
 
@@ -3998,8 +4031,16 @@ def _render_generated_scene(prompt, width=1024, height=1024, shot=0, style_overr
 # Local Stable Diffusion (free, unlimited, CPU) — primary image generator.
 # ---------------------------------------------------------------------------
 SD_MODEL_ID = "stabilityai/sd-turbo"
+# Photorealistic SD1.5 inpainting model (DreamShaper 8) accelerated with the
+# LCM LoRA so a garment swap completes in ~5 steps on the CPU VPS instead of
+# needing a GPU. This is the engine behind dress->suit / shirt->tuxedo edits.
+SD_INPAINT_MODEL_ID = os.environ.get("SD_INPAINT_MODEL_ID", "Lykon/dreamshaper-8-inpainting")
+LCM_LORA_ID = "latent-consistency/lcm-lora-sdv1-5"
 _SD_PIPE = None
 _SD_IMG2IMG = None
+_SD_INPAINT = None
+_SD_INPAINT_LCM = True
+_SD_INPAINT_LOCK = _threading.Lock()
 _SD_NEG = (
     "ugly, deformed, disfigured, low quality, lowres, blurry, bad anatomy, "
     "extra limbs, missing limbs, mutated, watermark, signature, text, words, "
@@ -4027,6 +4068,167 @@ def _load_sd():
     pipe.enable_attention_slicing()
     _SD_PIPE = pipe
     return _SD_PIPE
+
+
+def _load_sd_inpaint():
+    """Load the photorealistic SD1.5 inpainting pipeline + LCM LoRA (lazy, cached)."""
+    global _SD_INPAINT, _SD_INPAINT_LCM
+    if _SD_INPAINT is not None:
+        return _SD_INPAINT
+    if not HAS_DIFFUSERS:
+        return None
+    try:
+        import torch as _torch
+        _torch.set_num_threads(max(1, os.cpu_count() or 4))
+        pipe = StableDiffusionInpaintPipeline.from_pretrained(
+            SD_INPAINT_MODEL_ID,
+            variant="fp16",
+            torch_dtype=_torch.float32,
+            safety_checker=None,
+            requires_safety_checker=False,
+        )
+        try:
+            pipe.load_lora_weights(LCM_LORA_ID)
+            pipe.fuse_lora()
+            pipe.scheduler = LCMScheduler.from_config(pipe.scheduler.config)
+            _SD_INPAINT_LCM = True
+        except Exception as e:
+            # Without LCM fall back to the default scheduler (slower, more steps).
+            logging.warning(f"[SD] LCM LoRA unavailable, using standard scheduler: {e}")
+            _SD_INPAINT_LCM = False
+        pipe = pipe.to("cpu")
+        pipe.enable_attention_slicing()
+        try:
+            pipe.enable_vae_slicing()
+        except Exception:
+            pass
+        _SD_INPAINT = pipe
+        logging.info(f"[SD] inpaint model loaded: {SD_INPAINT_MODEL_ID} lcm={_SD_INPAINT_LCM}")
+        return _SD_INPAINT
+    except Exception as e:
+        logging.error(f"[SD] inpaint model load failed: {e}")
+        return None
+
+
+def _build_inpaint_garment_prompt(prompt: str, tgt: str):
+    """Build a photorealistic inpainting prompt for a garment replacement."""
+    p = (prompt or "").lower()
+    has_color = re.search(r"\b(black|charcoal|navy|dark|grey|gray|blue|brown|white|beige|cream|maroon|burgundy|green|olive|red)\b", p)
+    color = has_color.group(1) if has_color else ""
+    if re.search(r"\b(tuxedo|tux)\b", p):
+        garment = "tuxedo"
+        color = color or "black"
+    elif re.search(r"\b(suit|blazer|formal|three[- ]piece|dinner\s+jacket)\b", p):
+        garment = "formal suit"
+        color = color or "navy blue"
+    elif re.search(r"\b(dress|gown|frock)\b", p):
+        garment = "dress"
+        color = color or "elegant"
+    elif re.search(r"\b(shirt|t-shirt|tee|top|blouse)\b", p):
+        garment = "dress shirt"
+        color = color or "white"
+    elif re.search(r"\b(hoodie|sweater|jacket|coat)\b", p):
+        garment = re.search(r"\b(hoodie|sweater|jacket|coat)\b", p).group(1)
+        color = color or "dark"
+    elif re.search(r"\b(pants|trousers|jeans|shorts)\b", p):
+        garment = "trousers"
+        color = color or "dark"
+    else:
+        garment = "outfit"
+        color = color or "tailored"
+    if garment == "formal suit":
+        pos = (
+            f"photograph of a man wearing a plain tailored {color} formal suit jacket, white collared dress shirt, "
+            "dark silk necktie, realistic wool fabric with natural folds, proper tailoring, soft natural "
+            "lighting, sharp focus, professional portrait, photorealistic, high detail, no pocket square"
+        )
+    elif garment == "tuxedo":
+        pos = (
+            f"photograph of a man wearing a tailored {color} tuxedo with satin lapels, crisp white dress shirt, "
+            "black bow tie, realistic fabric texture, soft natural lighting, sharp focus, professional portrait, "
+            "photorealistic, high detail"
+        )
+    else:
+        pos = (
+            f"photograph of a person wearing a {color} {garment}, realistic fabric texture, proper fit, "
+            "natural folds, soft natural lighting, sharp focus, photorealistic, high detail"
+        )
+    neg = (
+        "t-shirt, tee shirt, casual clothes, hoodie, sweater, deformed, disfigured, bad anatomy, "
+        "extra limbs, extra heads, cartoon, painting, illustration, sketch, blurry, low quality, "
+        "watermark, text, logo, double image, pocket square, white stripes, horizontal lines, glitch"
+    )
+    return pos, neg
+
+
+def _inpaint_garment_swap(image: Image.Image, mask: Image.Image, prompt: str, tgt: str) -> Optional[Image.Image]:
+    """Replace the masked garment with real local diffusion inpainting.
+
+    Only the masked crop is regenerated; the face, neck, hair and background
+    stay pixel-identical to the user's original photo. This replaces the old
+    flat polygon 'suit painter' that ruined portraits.
+    """
+    if not HAS_DIFFUSERS or image is None or mask is None:
+        return None
+    try:
+        ma = np.array(mask.convert("L"))
+        ys, xs = np.where(ma > 40)
+        if len(xs) == 0 or len(ys) == 0:
+            return None
+        w, h = image.size
+        mx0, mx1, my0, my1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
+        pad = max(24, int(min(mx1 - mx0, my1 - my0) * 0.35))
+        x0 = max(0, mx0 - pad)
+        y0 = max(0, my0 - pad)
+        x1 = min(w, mx1 + pad)
+        y1 = min(h, my1 + pad)
+        if x1 - x0 < 64 or y1 - y0 < 64:
+            return None
+        crop = image.crop((x0, y0, x1, y1)).convert("RGB")
+        crop_mask = mask.crop((x0, y0, x1, y1)).convert("L")
+        S = int(os.environ.get("SD_INPAINT_SIZE", "384"))
+        crop_s = crop.resize((S, S), Image.LANCZOS)
+        # Slightly expand the conditioning mask so old collar/shirt edges are
+        # fully removed before blending the new garment in.
+        mask_s = crop_mask.resize((S, S), Image.NEAREST).filter(ImageFilter.MaxFilter(7)).filter(ImageFilter.GaussianBlur(1.5))
+        pos, neg = _build_inpaint_garment_prompt(prompt, tgt)
+        t_start = _time.time()
+        with _SD_INPAINT_LOCK:
+            pipe = _load_sd_inpaint()
+            if pipe is None:
+                return None
+            import torch as _torch
+            steps = 5 if _SD_INPAINT_LCM else 18
+            guidance = 1.5 if _SD_INPAINT_LCM else 6.5
+            seed = int(os.environ.get("SD_INPAINT_SEED", "42"))
+            gen = pipe(
+                prompt=pos,
+                negative_prompt=neg,
+                image=crop_s,
+                mask_image=mask_s,
+                width=S,
+                height=S,
+                num_inference_steps=steps,
+                guidance_scale=guidance,
+                generator=_torch.Generator(device="cpu").manual_seed(seed),
+            ).images[0].convert("RGB")
+        logging.info(f"[SD] garment inpaint done in {_time.time() - t_start:.1f}s ({steps} steps, {S}px)")
+        gen_full = gen.resize((x1 - x0, y1 - y0), Image.LANCZOS)
+        canvas = image.copy().convert("RGB")
+        canvas.paste(gen_full, (x0, y0))
+        # Feathered blend only over the garment mask; protected face/neck +
+        # background remain exactly the original pixels.
+        mf = np.array(mask.convert("L").filter(ImageFilter.GaussianBlur(3)), dtype=np.float32) / 255.0
+        base_arr = np.asarray(image.convert("RGB"), dtype=np.float32)
+        gen_arr = np.asarray(canvas, dtype=np.float32)
+        out = base_arr * (1.0 - mf[:, :, None]) + gen_arr * mf[:, :, None]
+        result = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
+        protect = mask.point(lambda v: 255 if v < 8 else 0)
+        result.paste(image.convert("RGB"), (0, 0), protect)
+        return result
+    except Exception as e:
+        logging.error(f"[SD] garment inpaint failed: {e}")
+        return None
 
 
 def _load_sd_img2img():
