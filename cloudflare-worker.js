@@ -4471,6 +4471,7 @@ const UPGRADE_URLS = {
 
 // Active AI plan id for this request (bundle/legacy included), or null.
 async function activeAiPlan(env, quotaId) {
+  if (env && env._restricted) return null; // admin-restricted accounts stay on free limits
   if (!env.USER_MEMORY || !quotaId || quotaId === 'anon') return null;
   try {
     const direct = await getSubscription(env, 'acronous_ai', quotaId);
@@ -4490,7 +4491,19 @@ function tierLimitFor(planId, kind, env) {
 }
 
 async function isProUser(env, quotaId) {
-  if (!env.USER_MEMORY || !quotaId || quotaId === 'anon') return false;
+  if (!quotaId || quotaId === 'anon') return false;
+  const d = await d1ControlFlag(env, `pro:${quotaId}`);
+  if (d !== undefined) {
+    if (!d.value) {
+      if (Date.now() - d.updated_at < 15 * 60 * 1000) return false;
+    } else {
+      try {
+        const data = JSON.parse(d.value);
+        if (typeof data?.until === 'number' && data.until > Date.now()) return true;
+      } catch {}
+    }
+  }
+  if (!env.USER_MEMORY) return false;
   try {
     const raw = await env.USER_MEMORY.get(`pro:${quotaId}`);
     if (!raw) return false;
@@ -4502,8 +4515,21 @@ async function isProUser(env, quotaId) {
 // Multi-product subscriptions: sub:<product>:<quotaId> -> {until, plan, ...}.
 // AI chat/image/video Pro-gating treats ANY active acronous_ai paid plan
 // (or the acronous_one bundle, or legacy pro:) as Pro.
+// D1 admin overrides win over KV so grants/revokes apply immediately globally.
 async function getSubscription(env, product, quotaId) {
-  if (!env.USER_MEMORY || !quotaId || quotaId === 'anon') return null;
+  if (!quotaId || quotaId === 'anon') return null;
+  const d = await d1ControlFlag(env, `sub:${product}:${quotaId}`);
+  if (d !== undefined) {
+    if (!d.value) {
+      if (Date.now() - d.updated_at < 15 * 60 * 1000) return null;
+    } else {
+      try {
+        const data = JSON.parse(d.value);
+        if (typeof data?.until === 'number' && data.until > Date.now()) return data;
+      } catch {}
+    }
+  }
+  if (!env.USER_MEMORY) return null;
   try {
     const raw = await env.USER_MEMORY.get(`sub:${product}:${quotaId}`);
     if (!raw) return null;
@@ -4603,6 +4629,8 @@ async function resolveApiKeyQuota(env, request) {
     if (!key || !key.startsWith('ak_')) return null;
     const keyId = key.split('.')[0];
     if (!keyId || !env.USER_MEMORY) return null;
+    const revoked = await d1ControlFlag(env, `api_key:${keyId}`);
+    if (revoked !== undefined && !revoked.value) return null;
     const raw = await env.USER_MEMORY.get(`api_key:${keyId}`);
     if (!raw) return null;
     const rec = JSON.parse(raw);
@@ -5907,6 +5935,72 @@ function getUserIdFromRequest(request) {
   } catch { return null; }
 }
 
+// Decode the caller's JWT payload (same unverified identity source used for
+// quota id) so dashboard.acronous.com moderation controls can be enforced.
+function jwtPayloadFromRequest(request) {
+  try {
+    const auth = request.headers.get('Authorization') || '';
+    const m = auth.match(/^Bearer\s+(.+)$/i);
+    let token = m ? m[1] : '';
+    if (!token || token.startsWith('ak_')) {
+      const cookie = request.headers.get('Cookie') || '';
+      const cm = cookie.match(/(?:^|;\s*)acronous_token=([^;]+)/);
+      if (cm) token = decodeURIComponent(cm[1]);
+    }
+    if (!token) return null;
+    const parts = token.split('.');
+    if (parts.length < 2) return null;
+    let payload = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    while (payload.length % 4) payload += '=';
+    return JSON.parse(atob(payload));
+  } catch { return null; }
+}
+
+async function d1ControlFlag(env, key) {
+  if (!env || !env.CONTROL_DB || !key) return undefined;
+  try {
+    const row = await env.CONTROL_DB.prepare('SELECT value, updated_at FROM flags WHERE key = ?').bind(key).first();
+    if (!row) return undefined;
+    return { value: String(row.value || ''), updated_at: Number(row.updated_at || 0) };
+  } catch { return undefined; }
+}
+
+async function activeModerationKey(env, key) {
+  const d = await d1ControlFlag(env, key);
+  if (d !== undefined) {
+    if (!d.value) return false;
+    let b = null;
+    try { b = JSON.parse(d.value); } catch { b = {}; }
+    if (b && typeof b.until === 'number' && b.until > 0 && b.until < Date.now()) return false;
+    return true;
+  }
+  if (!env.AUTH_USERS || !key) return false;
+  try {
+    const raw = await env.AUTH_USERS.get(key);
+    if (!raw) return false;
+    let b = null;
+    try { b = JSON.parse(raw); } catch { b = {}; }
+    if (b && typeof b.until === 'number' && b.until > 0 && b.until < Date.now()) return false;
+    return true;
+  } catch { return false; }
+}
+
+async function moderationForRequest(request, env) {
+  const out = { banned: false, restricted: false };
+  const payload = jwtPayloadFromRequest(request);
+  if (!payload) return out;
+  const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+  if (!email) return out;
+  const [globalBan, appBan, restricted] = await Promise.all([
+    activeModerationKey(env, `ban:${email}`),
+    activeModerationKey(env, `appban:acronous_ai:${email}`),
+    activeModerationKey(env, `restrict:acronous_ai:${email}`),
+  ]);
+  out.banned = globalBan || appBan;
+  out.restricted = restricted;
+  return out;
+}
+
 function sanitizeMemoryText(text, max) {
   if (!text || typeof text !== 'string') return '';
   return text.replace(/\s+/g, ' ').trim().slice(0, max);
@@ -6092,6 +6186,14 @@ export default {
       catch { return new Response('Auth proxy error', { status: 502 }); }
     }
 
+    // Admin moderation (dashboard.acronous.com): global/app bans + restrictions.
+    let _mod = { banned: false, restricted: false };
+    try { _mod = await moderationForRequest(request, env); } catch {}
+    if (_mod.banned && path !== '/health' && path !== '/status' && path !== '/api/status') {
+      return jsonOk({ response: 'Your Acronous AI access has been suspended by an administrator.', error: 'account_suspended', type: 'error' }, 403);
+    }
+    env._restricted = _mod.restricted === true;
+
     // Per-request identity for metering + GPU gating. Costs 1 KV read on
     // non-Pro requests (cached on env for the rest of this request). Never
     // throws — failure just means "treat as free user".
@@ -6106,8 +6208,11 @@ export default {
         env._apiKeyId = resolved.keyId;
       }
     } catch {}
-    try { env._isPro = await isProUser(env, env._quotaId); }
-    catch { env._isPro = false; }
+    if (env._restricted && env._apiKeyId) {
+      return jsonOk({ response: 'API access is restricted for this account.', error: 'account_restricted', type: 'error' }, 403);
+    }
+    if (env._restricted) { env._isPro = false; }
+    else { try { env._isPro = await isProUser(env, env._quotaId); } catch { env._isPro = false; } }
     // Per-key rate limit: 60 requests/minute — bursts beyond that get 429
     // instead of silently queuing on the small CPU brain.
     if (env._apiKeyId && (path.startsWith('/v1/') || path.startsWith('/api/'))) {
@@ -6122,7 +6227,7 @@ export default {
       } catch {}
     }
     // Any active AI tier (or the One bundle) counts as Pro for routing.
-    if (!env._isPro && env._quotaId && env._quotaId.startsWith('u:')) {
+    if (!env._isPro && !env._restricted && env._quotaId && env._quotaId.startsWith('u:')) {
       try { if (await activeAiPlan(env, env._quotaId)) env._isPro = true; } catch {}
     }
     // API developers with a positive credit balance get Pro-quality routing.

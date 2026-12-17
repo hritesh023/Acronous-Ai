@@ -87,6 +87,12 @@ id = "eb112976703e4447af69c13dd5f8824c"
 binding = "USER_MEMORY"
 id = "245e81f7a70c448d840cc399be821633"
 
+# Strongly-consistent admin control flags (bans/restrictions/plan overrides).
+[[d1_databases]]
+binding = "CONTROL_DB"
+database_name = "acronous-control"
+database_id = "881ed3c0-6e4e-4ab8-b271-44222187d43c"
+
 # Keep Contabo Ollama warm: Workers cron hits scheduled() every 5 min which
 # pings /api/tags (model keep_alive=24h). Without this the model unloads and
 # the first user after idle pays a 20-40s cold start / timeout.
