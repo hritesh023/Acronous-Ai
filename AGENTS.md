@@ -152,6 +152,34 @@
 - Default interval: 300s (5 min). Set `ACRONOUS_INTERNET_LEARN_INTERVAL` to override.
 - **Key files**: `acronous_llm/core/internet_learner.py` (InternetLearner + KnowledgeGraph), `acronous_llm/core/memory.py` (MemorySystem), `acronous_llm/autonomous.py` (standalone runner), `acronous_llm/server.py` (FastAPI endpoints).
 
+## Temperature Management (task-aware)
+- `core/llm.py::sampling_for_task()` selects temperature + repeat_penalty per task, clamped by `ACRONOUS_TEMPERATURE_MAX=1.0`:
+  * deterministic / folder / plan / extract / guardrail → `AGENTIC_TEMPERATURE_DETERMINISTIC=0.1`, `repeat_penalty=1.1` (prevents invented file facts/names).
+  * chat / reasoning → `ACRONOUS_TEMPERATURE=0.5`, `LLM_REPEAT_PENALTY=1.2` (measured CPU-safe).
+  * creative → `AGENTIC_TEMPERATURE_CREATIVE=0.7`; code → `AGENTIC_TEMPERATURE_CODE=0.7` with **repeat_penalty=1.0** (AGENTS.md codegen contract).
+- Sampling is recorded on LLM spans (`meta.temperature` / `acronous.temperature` OTLP) alongside nested tool spans, latency and token spend.
+
+## Self-Hosted Agentic Brain (CPU-only, no GPU required)
+- Package `acronous_llm/agentic/` extends the shared brain with **Pydantic** schemas, **LangGraph**-compatible stateful graphs (deterministic fallback when `langgraph` is absent), **Agent-to-Agent (A2A)** + **CrewAI**-style specialist roles (native coordinator fallback), **context engineering** (budgeted static-first prompt assembly), and a bounded tool registry.
+- **Memory backends**: local SQLite episodic/semantic/procedural default; optional self-hosted Mem0 / Letta / Zep via `ACRONOUS_MEMORY_BACKEND`.
+- **Vector backends**: local NumPy/SQLite default; optional self-hosted Qdrant / pgvector / Milvus / Weaviate / Chroma via `ACRONOUS_VECTOR_BACKEND`.
+- **Observability**: nested tool spans, latency and token spend in a local trace store (`GET /v1/agentic/traces`, `DATA_DIR/agentic/traces.jsonl`), plus optional self-hosted exporters for Langfuse, Arize Phoenix, Pydantic Logfire, W&B Weave, and LangSmith. All exporters are best-effort/off by default so the 24GB box stays fast.
+- **Workflow automation**: self-hosted n8n / Dify / Flowise / Langflow connectors (`POST /v1/workflows/trigger`), opt-in services in `contabo-vps/docker-compose.agentic.yml` (`--profile agentic`) so default RAM budget is unchanged.
+- **Acronous own MCP**: `POST /v1/mcp` (JSON-RPC 2.0 `initialize`, `tools/list`, `tools/call`) on `https://api.acronous.com`, authenticated with the API key created in the acronous.com API keys section (`X-Api-Key`). The brain also speaks MCP outbound via `ACRONOUS_MCP_URL` + `ACRONOUS_MCP_API_KEY`.
+- **New brain endpoints**: `POST /v1/agentic/run`, `POST /v1/agentic/folder/analyze`, `POST /v1/agentic/folder/plan`, `POST /v1/agentic/folder/create`, `GET /v1/agentic/folders`, `GET /v1/agentic/folder/file`, `GET /v1/agentic/folder/zip`, `DELETE /v1/agentic/folder`, `GET /v1/agentic/traces`, `GET /v1/agentic/capabilities`, `POST /v1/mcp`, `POST /v1/workflows/trigger`. Fast chat paths are unchanged.
+
+## Folder Intelligence & Gating (100% VPS-side)
+- **Everything runs inside the Contabo VPS.** Folders are created and stored on VPS disk under `DATA_DIR/folders/<safe_user_key>/<folder_name>/` by `acronous_llm/agentic/workspace.py`. Client devices only send prompts/files and browse or optionally download a VPS-built zip — no runtime logic depends on the user's laptop or device.
+- **Acronous AI**: AI folder analysis & creation (`POST /v1/folder/analyze`, `POST /v1/folder/create`, `/v1/folder/list|file|zip` on `api.acronous.com`) are **Pro (`ai_pro_monthly`) and Ultra (`ai_ultra_monthly`) only** — all other tiers get HTTP 402 paywall with `feature: 'folder_intelligence'`. Billing status/entitlements expose `folder_intelligence.allowed`.
+- **Navigwiz**: `POST /v1/folder/analyze`, `POST /v1/folder/create`, `/v1/folder/list|file|zip` on the Navigwiz AI worker are **free for everyone (including `nav_browser`)**; `/v1/research` (rank 1), `/v1/project/generate` (rank 2) and `/v1/agent/build` (rank 3) stay paid.
+- `user_key` is derived server-side from the authenticated identity; all paths are validated against traversal and bounded.
+- **Fixed VPS storage guard** (`ACRONOUS_FOLDER_*` in `config.py`): global 2GB cap, 256MB/user, 50 folders/user, 200 files/folder, 256KB/file, 40GB free-disk floor (matches `SELF_TRAIN_MIN_FREE_GB`). `FolderWorkspace` prunes oldest folders (LRU) before refusing; exhaustion returns HTTP 507 `storage_limit` (never a paywall, never a 500). Delete/zip endpoints let users reclaim space.
+- **VPS is a PRIVATE brain/automation layer — NEVER a public cloud service.** Only Cloudflare Workers (`api.acronous.com`, `navigwiz-ai.acronous.com`) are public. Nginx binds `127.0.0.1:80/443`, brain publishes only on the Docker gateway `172.18.0.1:8000`, and ALL origin routes require `X-Acronous-Internal-Key == ACRONOUS_INTERNAL_SECRET` (nginx map + FastAPI middleware, fail-closed). Workers inject that secret automatically on every origin fetch; no direct VPS IP fallbacks remain in any worker or client. Folder storage (`DATA_DIR/folders`) is confidential and only reachable through authenticated gateway APIs. Pro/Ultra enforcement uses `DATA_DIR/agentic/entitlements.db` (synced from billing webhooks via `X-Acronous-Sync-Secret`).
+- On Windows, `D:\Users\Hritesh\.ssh\contabo_key` has loose ACLs — `redeploy-all.ps1` automatically uses an ACL-restricted temp copy.
+- `camera_web` is pinned to `0.3.6` (transitive upgrade) so Flutter web builds succeed on the current Dart SDK (`0.3.5+3` fails with `@JS` annotation errors).
+- **Image service model (Dec 2026)**: `image-service/ai_model_engine.py` runs the latest Apache 2.0 CPU-feasible open model **Z-Image Turbo (6B distilled DiT, 8 steps)** locally via `stable-diffusion.cpp` (`sd-cli`, Ubuntu 24.04 binary installed on VPS host), with FLUX.2 Klein 4B / ERNIE-Image Turbo registry entries and `IMAGE_AI_MODEL_SPEC` override for upcoming models. Weights persist in `DATA_DIR/image-models` (14GB cap, 30GB free-disk floor); SD-Turbo/procedural fallback preserved. Brain LLM is unchanged.
+- Full ecosystem redeploy (laptop = deployment tool only): `powershell -ExecutionPolicy Bypass -File .\redeploy-all.ps1` (supports `-ValidateOnly`); post-deploy checks: `powershell -ExecutionPolicy Bypass -File .\verify-deploy.ps1`.
+
 ## Common Commands
 ```sh
 # Worker only

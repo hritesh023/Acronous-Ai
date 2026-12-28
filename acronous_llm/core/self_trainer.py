@@ -500,5 +500,5 @@ class SelfTrainer:
                 "resources": self.resource_snapshot(),
                 "brain": {"host": getattr(self.config, "BRAIN_HOST", "brain.acronous.com"),
                           "direct": getattr(self.config, "BRAIN_DIRECT_URL",
-                                            "http://167.86.104.155:11434"),
+                                            "http://brain:8000"),
                           "chat_model": getattr(self.config, "LLM_CHAT_MODEL", "qwen3:8b")}}

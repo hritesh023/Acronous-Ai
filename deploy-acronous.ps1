@@ -31,3 +31,4 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "`n=== Deployment Complete! ===" -ForegroundColor Cyan
 Write-Host "Worker: https://api.acronous.com"
 Write-Host "Frontend: https://ai.acronous.com"
+Write-Host "For the full ecosystem (Contabo brain + Navigwiz + pricing + MCP), run ../redeploy-all.ps1"

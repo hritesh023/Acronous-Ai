@@ -39,6 +39,14 @@ from fastapi import FastAPI, File, Form, UploadFile, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image, ImageDraw, ImageFilter, ImageOps, ImageEnhance, ImageStat, ImageFont
 
+# Latest open-source CPU image model (Z-Image Turbo etc.) via stable-diffusion.cpp.
+# Self-hosted weights on VPS persistent volume; optional with graceful fallback.
+try:
+    import ai_model_engine as AI_MODEL
+except Exception as _ai_model_err:
+    AI_MODEL = None
+    logging.warning("ai_model_engine unavailable: %s", _ai_model_err)
+
 # Local diffusion model (free, UNLIMITED, runs on CPU) — optional dependency.
 # When torch+diffusers are installed this becomes the primary image generator,
 # replacing the procedural scene engine. No external/rate-limited API involved.
@@ -2759,6 +2767,7 @@ async def capabilities():
         "voice_tts": HAS_EDGE_TTS,
         "voice_edit": HAS_PYDUB,
         "image_gen": True,
+        "image_model": AI_MODEL.status() if AI_MODEL is not None else None,
         "garment_inpaint": HAS_DIFFUSERS,
         "video_narration": HAS_EDGE_TTS,
     }
@@ -4603,7 +4612,16 @@ async def api_generate_image(
         h = max(256, min(1536, int(height)))
         style = (style or "").strip() or None
         img = None
-        if HAS_DIFFUSERS:
+        # Primary: latest open-source model (Z-Image Turbo, Apache 2.0) running
+        # locally on the VPS CPU via stable-diffusion.cpp. Falls through to the
+        # existing SD-Turbo / procedural engine if model weights aren't ready.
+        if AI_MODEL is not None:
+            try:
+                img = await _asyncio.to_thread(AI_MODEL.generate, prompt, w, h)
+            except Exception as e:
+                logging.error(f"generate-image open model error: {e}")
+                img = None
+        if img is None and HAS_DIFFUSERS:
             try:
                 img = await _asyncio.to_thread(generate_sd_image, prompt, style, 1, 256)
             except Exception as e:

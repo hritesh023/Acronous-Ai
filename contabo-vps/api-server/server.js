@@ -2238,6 +2238,120 @@ app.post('/v1/chat/generate-natural-response', async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// VPS-local brain proxy — agentic stack / MCP / folder workspace / traces
+// ---------------------------------------------------------------------------
+// Everything runs INSIDE this Contabo VPS: brain container (127.0.0.1:8000),
+// Nginx on :80, and this API server on :3000. Cloudflare is optional edge /
+// tunnel only — none of these endpoints require a Cloudflare Worker.
+// Folder routes enforce Pro/Ultra using the VPS entitlements DB (synced from
+// central billing when available), so hitting the VPS IP directly cannot
+// bypass the subscription gate.
+const BRAIN_INTERNAL_URL = (process.env.ACRONOUS_BRAIN_URL || 'http://brain:8000').replace(/\/$/, '');
+const FOLDER_PRO_PLANS = new Set(
+  (process.env.ACRONOUS_FOLDER_PLANS || 'ai_pro_monthly,ai_ultra_monthly')
+    .split(',').map((s) => s.trim()).filter(Boolean)
+);
+
+function vpsUserKey(req) {
+  let key = 'anon';
+  const auth = String(req.headers.authorization || '');
+  const m = auth.match(/^Bearer\s+([^.\s]+)\.([^.\s]+)/);
+  if (m) {
+    try {
+      const payload = JSON.parse(Buffer.from(m[2], 'base64url').toString('utf8'));
+      const sub = payload.sub || payload.user_id || payload.email;
+      if (sub) key = 'u_' + String(sub);
+    } catch {}
+  }
+  if (key === 'anon') {
+    const ip = String(req.headers['cf-connecting-ip'] || req.ip || req.socket.remoteAddress || 'anon');
+    key = 'ip_' + require('crypto').createHash('sha256').update(ip).digest('hex').slice(0, 16);
+  }
+  return key.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+}
+
+async function vpsPlanFor(req, userKey) {
+  try {
+    const r = await fetch(`${BRAIN_INTERNAL_URL}/v1/agentic/entitlements?user_key=${encodeURIComponent(userKey)}`, {
+      signal: AbortSignal.timeout(3000),
+      headers: process.env.ACRONOUS_INTERNAL_SECRET
+        ? { 'X-Acronous-Internal-Key': process.env.ACRONOUS_INTERNAL_SECRET } : {},
+    });
+    if (r.ok) {
+      const j = await r.json().catch(() => ({}));
+      return j.plan || '';
+    }
+  } catch {}
+  return '';
+}
+
+async function proxyToBrain(req, res, suffix, { timeoutMs = 180000, plan = '', userKey = '' } = {}) {
+  let qs = req.originalUrl.includes('?') ? '?' + req.originalUrl.split('?').slice(1).join('?') : '';
+  if (userKey && !qs.includes('user_key=')) {
+    qs += (qs ? '&' : '?') + 'user_key=' + encodeURIComponent(userKey);
+  }
+  const headers = {};
+  for (const [k, v] of Object.entries(req.headers)) {
+    const lk = k.toLowerCase();
+    if (lk === 'host' || lk === 'content-length' || lk === 'connection' || lk === 'transfer-encoding') continue;
+    headers[lk] = v;
+  }
+  headers['x-acronous-user-key'] = vpsUserKey(req);
+  if (process.env.ACRONOUS_INTERNAL_SECRET) {
+    headers['x-acronous-internal-key'] = process.env.ACRONOUS_INTERNAL_SECRET;
+  }
+  if (plan) headers['x-acronous-plan'] = plan;
+  headers['x-acronous-source'] = 'acronous_ai';
+  const isBody = !['GET', 'HEAD'].includes(req.method);
+  const body = isBody
+    ? (Buffer.isBuffer(req.body) ? req.body : (req.body && Object.keys(req.body).length ? JSON.stringify(req.body) : undefined))
+    : undefined;
+  if (body && !headers['content-type']) headers['content-type'] = 'application/json';
+  try {
+    const r = await fetch(`${BRAIN_INTERNAL_URL}${suffix}${qs}`, {
+      method: req.method, headers, body, signal: AbortSignal.timeout(timeoutMs),
+    });
+    const ct = r.headers.get('content-type') || '';
+    const buf = Buffer.from(await r.arrayBuffer());
+    res.status(r.status);
+    if (ct) res.setHeader('Content-Type', ct);
+    const cd = r.headers.get('content-disposition');
+    if (cd) res.setHeader('Content-Disposition', cd);
+    return res.send(buf);
+  } catch (e) {
+    console.error('[brain-proxy] error:', e && e.message);
+    return jsonOk(res, {
+      error: 'brain_unavailable',
+      response: 'The Acronous brain is briefly unavailable. Please try again in a moment.',
+      type: 'error',
+    }, 503);
+  }
+}
+
+// /v1/agentic/* and /v1/mcp — direct VPS access to the agentic brain
+app.all(/^\/v1\/(agentic(?:\/.*)?|mcp)$/, (req, res) => {
+  return proxyToBrain(req, res, req.path, { timeoutMs: 300000 });
+});
+
+// /v1/folder/* — VPS-native folder API (Pro/Ultra only), maps to brain workspace
+app.all(/^\/v1\/folder(?:\/.*)?$/, async (req, res) => {
+  const userKey = vpsUserKey(req);
+  const plan = await vpsPlanFor(req, userKey);
+  if (!FOLDER_PRO_PLANS.has(plan)) {
+    return jsonOk(res, {
+      type: 'paywall', error: 'quota_exceeded', feature: 'folder_intelligence',
+      product: 'acronous_ai', plan_required: 'ai_pro_monthly',
+      upgrade_url: 'https://acronous.com/pricing.html#ai',
+      response: 'AI folder creation and analysis is included with Acronous AI Pro (₹999/mo) and Ultra (₹2499/mo).',
+    }, 402);
+  }
+  const suffix = req.path === '/v1/folder/list'
+    ? '/v1/agentic/folders'
+    : req.path.replace(/^\/v1\/folder/, '/v1/agentic/folder');
+  return proxyToBrain(req, res, suffix, { timeoutMs: 300000, plan, userKey });
+});
+
 // SPA fallback
 app.get('*', (req, res) => {
   const indexPath = path.join(WEB_DIR, 'index.html');

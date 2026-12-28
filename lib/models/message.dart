@@ -1,6 +1,6 @@
 import 'dart:typed_data';
 
-enum AttachmentType { image, audio, video, text, pdf, other }
+enum AttachmentType { image, audio, video, text, pdf, other, folder }
 
 class MessageAttachment {
   final String name;
@@ -29,6 +29,8 @@ class MessageAttachment {
         return '📕';
       case AttachmentType.other:
         return '📎';
+      case AttachmentType.folder:
+        return '📁';
     }
   }
 

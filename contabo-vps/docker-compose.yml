@@ -6,9 +6,12 @@
 services:
   nginx:
     image: nginx:alpine
+    # PRIVATE BRAIN LAYER — loopback only. Public traffic enters exclusively
+    # through Cloudflare Workers (api.acronous.com); the VPS is never a public
+    # cloud service and its folder storage is never directly reachable.
     ports:
-      - "80:80"
-      - "443:443"
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:443:443"
     volumes:
       - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
       - ./web-build:/usr/share/nginx/html:ro
@@ -41,6 +44,7 @@ services:
       - EDITOR_SERVICE_URL=http://image-service:7860
       - SEARXNG_URL=http://searxng:8080
       - ACRONOUS_BRAIN_URL=http://brain:8000
+      - ACRONOUS_INTERNAL_SECRET=${ACRONOUS_INTERNAL_SECRET:-}
       - DATA_DIR=/data
     volumes:
       - ./data:/data
@@ -58,7 +62,10 @@ services:
       context: ../acronous_llm
       dockerfile: Dockerfile
     ports:
-      - "127.0.0.1:8000:8000"
+      # Bound to the acronous-net Docker gateway (172.18.0.1) so the
+      # remotely-managed cloudflared tunnel can reach brain.acronous.com/v1/*
+      # without exposing the brain on the public VPS IP.
+      - "172.18.0.1:8000:8000"
     environment:
       - ACRONOUS_LLM_PROVIDER=contabo
       - ACRONOUS_LLM_API_URL=http://ollama:11434/v1
@@ -105,6 +112,35 @@ services:
       - ACRONOUS_MEMORY_MAX_PER_SESSION=200
       - ACRONOUS_MEMORY_MAX_ROWS=20000
       - DATA_DIR=/data/brain
+      # ── Self-hosted agentic stack (VPS-only; no Cloudflare KV/Workers) ──
+      # Local SQLite memory/vectors/traces + bounded VPS folder workspace.
+      # Secrets (ACRONOUS_SYNC_SECRET, ACRONOUS_INTERNAL_SECRET,
+      # ACRONOUS_MCP_API_KEY) come from .env / secrets — never inline here.
+      - AGENTIC_ENABLED=true
+      - AGENTIC_MAX_STEPS=6
+      - AGENTIC_DEADLINE_S=60
+      - AGENTIC_MAX_DELEGATES=2
+      # Task-aware temperature management (hard ceiling = 1.0)
+      - ACRONOUS_TEMPERATURE=0.5
+      - ACRONOUS_TEMPERATURE_MAX=1.0
+      - AGENTIC_TEMPERATURE_DETERMINISTIC=0.1
+      - AGENTIC_TEMPERATURE_REASONING=0.5
+      - AGENTIC_TEMPERATURE_CREATIVE=0.7
+      - AGENTIC_TEMPERATURE_CODE=0.7
+      - ACRONOUS_MCP_URL=http://brain:8000/v1/mcp
+      - ACRONOUS_MCP_REQUIRED=true
+      - ACRONOUS_MEMORY_BACKEND=local
+      - ACRONOUS_VECTOR_BACKEND=local
+      - ACRONOUS_FOLDER_MAX_TOTAL_MB=2048
+      - ACRONOUS_FOLDER_MAX_USER_MB=256
+      - ACRONOUS_FOLDER_MAX_FILES_PER_FOLDER=200
+      - ACRONOUS_FOLDER_MAX_FILE_BYTES=262144
+      - ACRONOUS_FOLDER_MIN_FREE_GB=40
+      - ACRONOUS_FOLDER_GATE=true
+      - ACRONOUS_FOLDER_PLANS=ai_pro_monthly,ai_ultra_monthly
+      - ACRONOUS_SYNC_SECRET=${ACRONOUS_SYNC_SECRET:-}
+      - ACRONOUS_INTERNAL_SECRET=${ACRONOUS_INTERNAL_SECRET:-}
+      - ACRONOUS_MCP_API_KEY=${ACRONOUS_MCP_API_KEY:-}
     volumes:
       - ./data/brain:/data/brain
       - ollama_data:/root/.ollama:ro
@@ -113,7 +149,8 @@ services:
     networks:
       - acronous-net
     healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8000/v1/brain/info',timeout=5)"]
+      # /health is the only unauthenticated liveness route on the private brain.
+      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8000/health',timeout=5)"]
       interval: 60s
       timeout: 10s
       retries: 3
@@ -127,10 +164,20 @@ services:
       - OLLAMA_VISION_MODEL=qwen2.5vl:7b
       - OLLAMA_MODEL=qwen3.5:2b
       - PORT=7860
+      # Latest open-source CPU image model (Z-Image Turbo, Apache 2.0) —
+      # self-hosted weights + stable-diffusion.cpp binary mounted from VPS.
+      - IMAGE_AI_MODEL_ENABLED=true
+      - IMAGE_AI_MODEL=z-image-turbo
+      - IMAGE_AI_STEPS=4
+      - IMAGE_AI_MAX_RES=384
+      - IMAGE_AI_TIMEOUT_S=1200
+      - IMAGE_AI_MODELS_DIR=/app/models
     ports:
       - "127.0.0.1:7860:7860"
     volumes:
       - ./data/rembg:/root/.rembg
+      - ./data/image-models:/app/models
+      - /usr/local/bin/sd-cli:/usr/local/bin/sd-cli:ro
     restart: unless-stopped
     mem_limit: 10g
     networks:
@@ -167,6 +214,7 @@ services:
     environment:
       - PORT=3000
       - BRAIN_URL=http://brain:8000
+      - ACRONOUS_INTERNAL_SECRET=${ACRONOUS_INTERNAL_SECRET:-}
       - API_URL=https://api.acronous.com
       - OLLAMA_URL=http://ollama:11434
       - VPS_METRICS_URL=http://vps-monitor:9100/metrics

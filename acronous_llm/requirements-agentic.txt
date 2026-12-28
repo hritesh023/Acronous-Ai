@@ -1,0 +1,27 @@
+# Opt-in extras for FULL self-hosted agentic deployments (build with
+# --build-arg ACRONOUS_AGENTIC_FULL=1). The default brain image does NOT
+# install these — the agentic stack runs on stdlib + numpy + httpx + pydantic,
+# CPU-only, with local SQLite/RAG memory and VPS-local folders.
+#
+# VPS fixed-disk quotas live in config.py / docker-compose.yml:
+#   ACRONOUS_FOLDER_MAX_TOTAL_MB=2048 (2GB global), ACRONOUS_FOLDER_MAX_USER_MB=256,
+#   ACRONOUS_FOLDER_MAX_FILE_BYTES=262144, ACRONOUS_FOLDER_MIN_FREE_GB=40
+#   ACRONOUS_MCP_URL=http://brain:8000/v1/mcp (VPS-local, no Cloudflare KV)
+#
+# All services below MUST point to self-hosted containers on the VPS/LAN;
+# never configure a rate-limited cloud model service.
+langgraph
+crewai
+langfuse
+arize-phoenix
+pydantic-logfire
+weave
+qdrant-client
+chromadb
+pgvector
+pymilvus
+weaviate-client
+mem0ai
+zep-cloud
+letta-client
+httpx

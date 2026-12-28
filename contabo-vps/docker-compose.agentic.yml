@@ -1,0 +1,188 @@
+# OPTIONAL self-hosted agentic services for the Contabo VPS.
+#
+# All services are behind `profiles: ["agentic"]`, so the default
+# `docker compose up -d` resource footprint (24GB RAM box) is UNCHANGED.
+# Start deliberately, e.g.:
+#   docker compose --profile agentic up -d qdrant langfuse
+# or merge with the main stack:
+#   docker compose -f docker-compose.yml -f docker-compose.agentic.yml --profile agentic up -d
+#
+# The brain's built-in stack (folders, SQLite memory/vectors, traces, MCP,
+# entitlements) needs NONE of these. Enable only what your hardware allows.
+# Dify / Flowise / Langflow are heavy (~2GB each) — bigger hardware only.
+# Never point any of these at a cloud/rate-limited model service; set their
+# LLM/Ollama base URL to http://ollama:11434.
+services:
+  # Lightweight (~1g) — safe on the 24GB box if you want a dedicated vector DB.
+  qdrant:
+    image: qdrant/qdrant:v1.12.1
+    profiles: ["agentic"]
+    volumes:
+      - agentic_qdrant:/qdrant/storage
+    expose:
+      - "6333"
+    restart: unless-stopped
+    mem_limit: 1g
+    networks:
+      - acronous-net
+
+  # Chroma (~512m) — alternative to Qdrant; enable one vector DB at a time.
+  chroma:
+    image: chromadb/chroma:0.5.20
+    profiles: ["agentic"]
+    environment:
+      - IS_PERSISTENT=TRUE
+      - PERSIST_DIRECTORY=/chroma/chroma
+      - ANONYMIZED_TELEMETRY=FALSE
+    volumes:
+      - agentic_chroma:/chroma/chroma
+    expose:
+      - "8000"
+    restart: unless-stopped
+    mem_limit: 512m
+    networks:
+      - acronous-net
+
+  # PostgreSQL + pgvector (~1g) — shared DB for pgvector / n8n / Langfuse.
+  agentic-postgres:
+    image: pgvector/pgvector:pg16
+    profiles: ["agentic"]
+    environment:
+      - POSTGRES_USER=${AGENTIC_POSTGRES_USER:-acronous}
+      - POSTGRES_PASSWORD=${AGENTIC_POSTGRES_PASSWORD:-change-me}
+      - POSTGRES_DB=${AGENTIC_POSTGRES_DB:-acronous_agentic}
+    volumes:
+      - agentic_pgdata:/var/lib/postgresql/data
+    expose:
+      - "5432"
+    restart: unless-stopped
+    mem_limit: 1g
+    networks:
+      - acronous-net
+
+  # n8n workflow automation (~512m) — safe on the 24GB box.
+  n8n:
+    image: n8nio/n8n:1.75.0
+    profiles: ["agentic"]
+    environment:
+      - N8N_HOST=0.0.0.0
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=http
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY:-change-me-32-chars-minimum}
+      - DB_TYPE=postgresdb
+      - DB_HOST=agentic-postgres
+      - DB_DATABASE=${AGENTIC_POSTGRES_DB:-acronous_agentic}
+      - DB_USER=${AGENTIC_POSTGRES_USER:-acronous}
+      - DB_PASSWORD=${AGENTIC_POSTGRES_PASSWORD:-change-me}
+    expose:
+      - "5678"
+    depends_on:
+      - agentic-postgres
+    restart: unless-stopped
+    mem_limit: 512m
+    networks:
+      - acronous-net
+
+  # Langfuse tracing (~1g) — needs agentic-postgres; optional clickhouse on bigger hardware.
+  langfuse:
+    image: langfuse/langfuse:2
+    profiles: ["agentic"]
+    environment:
+      - DATABASE_URL=postgresql://${AGENTIC_POSTGRES_USER:-acronous}:${AGENTIC_POSTGRES_PASSWORD:-change-me}@agentic-postgres:5432/${AGENTIC_POSTGRES_DB:-acronous_agentic}
+      - NEXTAUTH_SECRET=${LANGFUSE_NEXTAUTH_SECRET:-change-me}
+      - SALT=${LANGFUSE_SALT:-change-me}
+      - NEXTAUTH_URL=http://langfuse:3000
+      - TELEMETRY_ENABLED=false
+    expose:
+      - "3000"
+    depends_on:
+      - agentic-postgres
+    restart: unless-stopped
+    mem_limit: 1g
+    networks:
+      - acronous-net
+
+  # Arize Phoenix OTLP tracing (~1g) — PHOENIX_ENDPOINT=http://arize-phoenix:6006
+  arize-phoenix:
+    image: arizephoenix/phoenix:latest
+    profiles: ["agentic"]
+    environment:
+      - PHOENIX_SQL_DATABASE_URL=sqlite:////data/phoenix.db
+    volumes:
+      - agentic_phoenix:/data
+    expose:
+      - "6006"
+      - "4317"
+    restart: unless-stopped
+    mem_limit: 1g
+    networks:
+      - acronous-net
+
+  # ── BIGGER HARDWARE ONLY (each ~1-2g RAM; do not enable all on 24GB) ──
+  dify:
+    image: langgenius/dify-api:1.1.3
+    profiles: ["agentic"]
+    environment:
+      - MODE=api
+      - DB_HOST=agentic-postgres
+      - REDIS_HOST=agentic-redis
+      - LLM_BACKEND=http://ollama:11434
+    expose:
+      - "5001"
+    depends_on:
+      - agentic-postgres
+    restart: unless-stopped
+    mem_limit: 2g
+    networks:
+      - acronous-net
+
+  agentic-redis:
+    image: redis:7-alpine
+    profiles: ["agentic"]
+    mem_limit: 256m
+    restart: unless-stopped
+    networks:
+      - acronous-net
+
+  flowise:
+    image: flowiseai/flowise:2.2.6
+    profiles: ["agentic"]
+    environment:
+      - DATABASE_PATH=/root/.flowise
+      - FLOWISE_USERNAME=${FLOWISE_USERNAME:-acronous}
+      - FLOWISE_PASSWORD=${FLOWISE_PASSWORD:-change-me}
+    volumes:
+      - agentic_flowise:/root/.flowise
+    expose:
+      - "3000"
+    restart: unless-stopped
+    mem_limit: 1g
+    networks:
+      - acronous-net
+
+  langflow:
+    image: langflowai/langflow:1.2.0
+    profiles: ["agentic"]
+    environment:
+      - LANGFLOW_DATABASE_URL=sqlite:////app/langflow/langflow.db
+      - LANGFLOW_AUTO_LOGIN=false
+    volumes:
+      - agentic_langflow:/app/langflow
+    expose:
+      - "7860"
+    restart: unless-stopped
+    mem_limit: 1g
+    networks:
+      - acronous-net
+
+volumes:
+  agentic_qdrant:
+  agentic_chroma:
+  agentic_pgdata:
+  agentic_phoenix:
+  agentic_flowise:
+  agentic_langflow:
+
+networks:
+  acronous-net:
+    driver: bridge

@@ -15,6 +15,10 @@ class PaywallBus {
     _nav = key;
   }
 
+  /// Root navigator key, exposed for non-widget producers that need to show
+  /// UI (e.g. the VPS folder browser in ChatProvider).
+  static GlobalKey<NavigatorState>? get navigator => _nav;
+
   /// Returns true when [e] was a paywall AND navigation was triggered.
   /// Throttled to one push per 3s so burst 402s don't stack pricing pages.
   static bool handle(Object e) {

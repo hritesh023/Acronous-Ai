@@ -24,8 +24,31 @@ function allowedCorsOrigin(request) {
 
 const LANDING_AUTH_PATHS = ['/api/auth/', '/login', '/login.html', '/signup', '/signup.html', '/dashboard', '/dashboard.html', '/logout'];
 
+// ── Private VPS origin gate ─────────────────────────────────────────────────
+// The Contabo VPS is a confidential brain/automation layer, never a public
+// cloud service. Every fetch from this Worker to a VPS origin automatically
+// carries the internal shared secret set at the top of fetch().
+const PRIVATE_BRAIN_HOSTS = new Set([
+  'brain.acronous.com', 'ollama.acronous.com', 'brain-ollama.acronous.com',
+  'image-service.acronous.com', 'search.acronous.com',
+]);
+const _nativeFetch = globalThis.fetch.bind(globalThis);
+globalThis.fetch = function (input, init) {
+  try {
+    const req = input instanceof Request ? input : new Request(input, init);
+    const host = new URL(req.url).hostname;
+    const key = globalThis.__ACRONOUS_INTERNAL_KEY__ || '';
+    if (PRIVATE_BRAIN_HOSTS.has(host) && key && !req.headers.has('X-Acronous-Internal-Key')) {
+      const headers = new Headers(req.headers);
+      headers.set('X-Acronous-Internal-Key', key);
+      return _nativeFetch(new Request(req, { headers }));
+    }
+  } catch {}
+  return _nativeFetch(input, init);
+};
+
 const SEARXNG_URLS = [
-  'http://167.86.104.155/search', // Self-hosted on Contabo VPS (primary — always up)
+  'https://search.acronous.com/search', // Private Contabo VPS origin (internal key required)
   'https://searx.be/search', 'https://search.sapti.me/search',
   'https://searx.tuxcloud.net/search', 'https://searx.work/search',
   'https://searx.info/search', 'https://search.bus-hit.me/search',
@@ -33,13 +56,11 @@ const SEARXNG_URLS = [
   'https://paulgo.io/search', 'https://search.projectsegfau.lt/search',
 ];
 
-// ── Ollama resilience: never fail with "No Ollama URL" ─────────────────────
-// Priority: explicit secret → tunnel hostname → direct Contabo IP.
-// The tunnel (ollama.acronous.com → localhost:11434) survives IP changes;
-// the direct IP survives tunnel outages. Both are tried per request.
+// ── Ollama resilience: private tunnel origin only ──────────────────────────
+// The VPS is a private brain layer, never a public cloud service: no direct
+// VPS IP fallbacks. All origin requests carry ACRONOUS_INTERNAL_SECRET.
 const OLLAMA_FALLBACK_URLS = [
   'https://ollama.acronous.com',
-  'http://167.86.104.155:11434',
 ];
 
 function resolveOllamaBases(env) {
@@ -71,7 +92,6 @@ function resolveOllamaBases(env) {
 //   brainLearn()   — teach-back: every turn becomes training signal.
 const BRAIN_FALLBACK_URLS = [
   'https://brain.acronous.com',
-  'http://167.86.104.155:8000',
 ];
 
 function resolveBrainBases(env) {
@@ -83,6 +103,7 @@ function resolveBrainBases(env) {
     seen.add(v);
     out.push(v);
   };
+  push(env.ACRONOUS_BRAIN_URL);
   push(env.BRAIN_URL);
   for (const u of BRAIN_FALLBACK_URLS) push(u);
   return out;
@@ -683,7 +704,7 @@ const SEARXNG_SHUF = SEARXNG_URLS.sort(() => Math.random() - 0.5);
 // Free unlimited search via Contabo VPS Python service (DuckDuckGo + Google + Wikipedia)
 // Falls back to in-worker DuckDuckGo scraping if Python service is unreachable
 async function searchPythonService(query, maxResults = 8, env = {}) {
-  const editorUrl = env.EDITOR_SERVICE_URL || 'http://167.86.104.155/image-service';
+  const editorUrl = env.EDITOR_SERVICE_URL || 'https://image-service.acronous.com';
   if (!editorUrl) return null;
   try {
     const url = `${editorUrl}/search?q=${encodeURIComponent(query)}&max_results=${maxResults}`;
@@ -4439,10 +4460,12 @@ function catalogEntryForPlan(plan, env) {
 
 function publicCatalog(env) {
   const legacyPrice = Math.round(billingAmountPaise(env) / 100);
+  const folderFeatures = ['AI folder analysis & creation (stored on your Acronous VPS)'];
   return Object.entries(BILLING_CATALOG).map(([id, p]) => ({
     id, product: p.product, kind: p.kind, label: p.label,
     price_inr: p.amount_inr, currency: 'INR', days: p.days,
     credits: p.credits || 0, api_credits: p.api_credits || 0,
+    ...((id === 'ai_pro_monthly' || id === 'ai_ultra_monthly') ? { features: folderFeatures } : {}),
   })).concat([{ id: 'pro_monthly', product: 'acronous_ai', kind: 'subscription',
     label: 'Acronous Pro — Monthly (legacy)', price_inr: legacyPrice, currency: 'INR', days: 30 }]);
 }
@@ -4727,6 +4750,138 @@ function paywallResponse(env, kind, used, limit) {
     tier_limits: tier,
     upgrade_url: UPGRADE_URLS.acronous_ai,
   }, 402);
+}
+
+// ── Pro/Ultra folder intelligence gate (VPS-backed folders) ───────────────
+// Folder analysis and VPS folder creation are gated to Acronous AI Pro/Ultra.
+// `user_key` is ALWAYS derived server-side from env._quotaId for VPS storage
+// isolation — a client-supplied user_key is never trusted.
+const AI_FOLDER_PLANS = new Set(['ai_pro_monthly', 'ai_ultra_monthly']);
+const FOLDER_INTELLIGENCE_MESSAGE =
+  'AI folder creation and analysis is included with Acronous AI Pro (₹999/mo) and Ultra (₹2499/mo). ' +
+  'Upgrade at https://acronous.com/pricing.html#ai to unlock folder intelligence.';
+const STORAGE_LIMIT_MESSAGE =
+  'VPS folder storage is full — download or delete an older folder to make room.';
+
+function folderUserKey(quotaId) {
+  return String(quotaId || 'anon').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 96) || 'anon';
+}
+
+async function folderIntelligenceAllowed(env, quotaId) {
+  if (!env || !quotaId || quotaId === 'anon' || env._restricted) return false;
+  // API-key callers pay per call with prepaid credits instead of a plan.
+  if (env._apiKeyId && quotaId.startsWith('u:')) {
+    try { return (await getApiCredits(env, quotaId)) > 0; } catch { return false; }
+  }
+  let plan = null;
+  try { plan = await activeAiPlan(env, quotaId); } catch {}
+  if (plan && AI_FOLDER_PLANS.has(plan)) return true;
+  // Legacy `pro:` flag unlocks folder intelligence ONLY when it records an
+  // actual Pro/Ultra AI plan (not the ₹299 pro_monthly alias or other products).
+  if (plan === 'pro_monthly') {
+    try {
+      const raw = env.USER_MEMORY ? await env.USER_MEMORY.get(`pro:${quotaId}`) : null;
+      const rec = raw ? JSON.parse(raw) : null;
+      if (rec && typeof rec.until === 'number' && rec.until > Date.now() &&
+          AI_FOLDER_PLANS.has(rec.plan)) return true;
+    } catch {}
+  }
+  try {
+    const sub = await getSubscription(env, 'acronous_ai', quotaId);
+    if (sub && AI_FOLDER_PLANS.has(sub.plan)) return true;
+  } catch {}
+  return false;
+}
+
+async function requireAiFolderPlan(env, feature) {
+  const allowed = await folderIntelligenceAllowed(env, env._quotaId);
+  if (allowed) return null;
+  return jsonOk({
+    response: FOLDER_INTELLIGENCE_MESSAGE,
+    type: 'paywall',
+    error: 'quota_exceeded',
+    feature: feature || 'folder_intelligence',
+    product: 'acronous_ai',
+    plan_required: 'ai_pro_monthly',
+    plans: ['ai_pro_monthly', 'ai_ultra_monthly'],
+    upgrade_url: UPGRADE_URLS.acronous_ai,
+  }, 402);
+}
+
+function storageLimitResponse() {
+  return jsonOk({
+    error: 'storage_limit',
+    response: STORAGE_LIMIT_MESSAGE,
+    type: 'error',
+  }, 507);
+}
+
+// Internal headers let the VPS brain enforce the same Pro/Ultra entitlements
+// and user isolation even when Cloudflare is bypassed on the hot path.
+async function folderBrainHeaders(env) {
+  let plan = '';
+  try { plan = (await activeAiPlan(env, env._quotaId)) || ''; } catch {}
+  const internalKey = String(env.ACRONOUS_INTERNAL_SECRET || '').trim();
+  return {
+    'Content-Type': 'application/json',
+    'X-Acronous-User-Key': folderUserKey(env._quotaId),
+    'X-Acronous-Plan': plan,
+    ...(internalKey ? { 'X-Acronous-Internal-Key': internalKey } : {}),
+    'X-Acronous-Source': 'acronous_ai',
+  };
+}
+
+// Returns {ok, status, data}. A 507 storage_limit is terminal (no fallback
+// retries); other brain failures try the remaining self-hosted bases.
+async function folderBrainRequest(env, path, body) {
+  const bases = resolveBrainBases(env);
+  const headers = await folderBrainHeaders(env);
+  for (let i = 0; i < bases.length; i++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, i === 0 ? 180000 : 5000);
+    try {
+      const resp = await fetch(`${bases[i]}${path}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body || {}),
+        signal: ctrl.signal,
+      });
+      const data = await resp.json().catch(() => null);
+      if (resp.status === 507 || data?.error === 'storage_limit') {
+        return { ok: false, status: 507, data };
+      }
+      if (resp.ok && data) return { ok: true, status: resp.status, data };
+    } catch {}
+    finally { clearTimeout(timer); }
+  }
+  return { ok: false, status: 0, data: null };
+}
+
+// Fire-and-forget entitlement sync to the VPS-local DB so the brain enforces
+// Pro/Ultra folder gates itself without needing Cloudflare in the hot path.
+function syncEntitlementToBrain(env, ctx, quotaId, planId, untilMs) {
+  const secret = String(env.ACRONOUS_SYNC_SECRET || '').trim();
+  if (!secret || !quotaId || !quotaId.startsWith('u:')) return;
+  if (!resolveBrainBases(env).length) return;
+  const payload = JSON.stringify({
+    user_key: folderUserKey(quotaId),
+    plan: String(planId || ''),
+    until_ms: typeof untilMs === 'number' ? untilMs : 0,
+  });
+  const task = (async () => {
+    for (const base of resolveBrainBases(env)) {
+      try {
+        const resp = await fetch(`${base}/v1/agentic/entitlements/sync`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Acronous-Sync-Secret': secret },
+          body: payload,
+          signal: AbortSignal.timeout(4000),
+        });
+        if (resp.ok) return;
+      } catch {}
+    }
+  })().catch(() => {});
+  try { if (ctx && ctx.waitUntil) ctx.waitUntil(task); } catch {}
 }
 
 function razorpayAuth(env) {
@@ -5144,6 +5299,86 @@ async function parseMultipartForm(request) {
     return parseMultipartManual(buf, boundary);
   }
   return await request.formData();
+}
+
+// ── Folder upload normalization (all input untrusted) ─────────────────────
+const FOLDER_TEXT_EXT_RE = /\.(?:txt|md|markdown|json|ya?ml|toml|ini|cfg|conf|env|csv|tsv|html?|css|scss|less|js|mjs|cjs|jsx|ts|tsx|py|rb|go|rs|java|kt|kts|swift|c|h|cc|cpp|hpp|cs|php|sql|sh|bash|zsh|ps1|bat|vue|svelte|dart|lua|pl|r|scala|gradle|xml|svg|gitignore|editorconfig|lock)$/i;
+const FOLDER_TEXT_NAMES = new Set(['dockerfile', 'makefile', 'readme', 'license', 'procfile', 'gemfile', 'rakefile', 'cmakelists.txt']);
+const FOLDER_MAX_FILE_CHARS = 256 * 1024;
+const FOLDER_MAX_TOTAL_BYTES = 2 * 1024 * 1024;
+const FOLDER_MAX_FILES = 150;
+
+function cleanFolderRelPath(raw) {
+  const s = safeText(raw, 400).replace(/\\/g, '/').replace(/^\/+/, '').trim();
+  const parts = [];
+  for (const seg of s.split('/')) {
+    if (!seg || seg === '.' || seg === '..') continue;
+    parts.push(seg.replace(/[^\w.\- ()[\]+@]/g, '_').slice(0, 120));
+  }
+  return parts.slice(-8).join('/');
+}
+
+function safePlanRelPath(raw) {
+  const s = String(raw || '').replace(/\\/g, '/').trim();
+  if (!s || s.startsWith('/') || /^[A-Za-z]:/.test(s) || s.includes('..') || /[\u0000-\u001f]/.test(s)) return '';
+  const parts = s.split('/');
+  if (parts.some((p) => !p || p === '.' || p === '..')) return '';
+  return parts.join('/').slice(0, 400);
+}
+
+function looksBinaryText(text) {
+  const n = Math.min(text.length, 8000);
+  let bad = 0;
+  for (let i = 0; i < n; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 0) return true;
+    if (c < 9 || (c > 13 && c < 32)) bad++;
+  }
+  return n > 0 && bad / n > 0.05;
+}
+
+function isTextFolderFile(name, text) {
+  const lower = String(name || '').toLowerCase();
+  const base = lower.split('/').pop() || '';
+  const extOk = FOLDER_TEXT_EXT_RE.test(lower) || FOLDER_TEXT_NAMES.has(base) || !base.includes('.');
+  return extOk && !looksBinaryText(text);
+}
+
+function sanitizePlanForClient(plan) {
+  const p = (plan && typeof plan === 'object') ? plan : {};
+  const out = {
+    folder_name: safeText(p.folder_name || p.name, 120).trim(),
+    folders: Array.isArray(p.folders)
+      ? p.folders.map((f) => safePlanRelPath(safeText(f, 400))).filter(Boolean).slice(0, 200)
+      : [],
+    files: Array.isArray(p.files)
+      ? p.files
+          .map((f) => {
+            if (typeof f === 'string') {
+              const safe = safePlanRelPath(safeText(f, 400));
+              return safe ? { path: safe, content: '' } : null;
+            }
+            const safe = safePlanRelPath(safeText(f?.path || f?.name, 400));
+            return safe ? { path: safe, content: safeText(f?.content, FOLDER_MAX_FILE_CHARS) } : null;
+          })
+          .filter(Boolean)
+          .slice(0, 200)
+      : [],
+    notes: safeText(p.notes, 4000),
+  };
+  return out;
+}
+
+function binaryResponseHeaders(fileName) {
+  const safe = String(fileName || 'acronous-folder').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80) || 'acronous-folder';
+  return {
+    'Content-Type': 'application/zip',
+    'Content-Disposition': `attachment; filename="${safe}.zip"`,
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Api-Key',
+    'Cache-Control': 'no-store',
+  };
 }
 
 // Safe wrapper: always returns a string, never null
@@ -6190,8 +6425,292 @@ async function handleMultipartVision(request, env, systemPrompt) {
   return jsonOk({ response: content, session_id: sessionId, type: 'chat' });
 }
 
+// ── Acronous MCP (JSON-RPC 2.0 over HTTP, API-key authenticated) ──────────
+const MCP_TOOLS = [
+  {
+    name: 'acronous.chat',
+    description: 'Chat with the self-hosted Acronous AI assistant.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        message: { type: 'string', description: 'Message to send' },
+        session_id: { type: 'string', description: 'Optional conversation session id' },
+      },
+      required: ['message'],
+    },
+  },
+  {
+    name: 'acronous.folder.analyze',
+    description: 'Analyze a folder of text/code files on the Acronous VPS (Pro/Ultra or API credits).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        folder_name: { type: 'string' },
+        files: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string' },
+              name: { type: 'string' },
+              size: { type: 'integer' },
+              content: { type: 'string' },
+            },
+          },
+        },
+        message: { type: 'string' },
+        session_id: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'acronous.folder.create',
+    description: 'Create a real folder with generated files on the Acronous VPS (Pro/Ultra or API credits).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: 'Describe the folder/project to create' },
+        folder_name: { type: 'string' },
+        files: { type: 'array', items: { type: 'object' } },
+        existing_files: { type: 'array', items: { type: 'string' } },
+        session_id: { type: 'string' },
+      },
+      required: ['prompt'],
+    },
+  },
+  {
+    name: 'acronous.folder.list',
+    description: 'List folders created for this account on the Acronous VPS.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'acronous.rag.search',
+    description: 'Search the self-hosted brain RAG knowledge base.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' },
+        k: { type: 'integer' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'acronous.memory.recall',
+    description: 'Recall learned preferences from the self-hosted brain.',
+    inputSchema: {
+      type: 'object',
+      properties: { limit: { type: 'integer' } },
+    },
+  },
+  {
+    name: 'acronous.workflow.trigger',
+    description: 'Trigger a self-hosted brain workflow.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workflow: { type: 'string' },
+        input: { type: 'object' },
+      },
+      required: ['workflow'],
+    },
+  },
+  {
+    name: 'acronous.brain.info',
+    description: 'Get status and capabilities of the self-hosted brain.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'acronous.agentic.run',
+    description: 'Run an agentic task on the self-hosted brain.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string' },
+        session_id: { type: 'string' },
+      },
+      required: ['prompt'],
+    },
+  },
+];
+
+function mcpTextResult(text, isError = false) {
+  return {
+    content: [{ type: 'text', text: String(text || '') }],
+    ...(isError ? { isError: true } : {}),
+  };
+}
+
+function mcpRpcError(id, code, message, status = 200, data = null) {
+  return jsonOk({
+    jsonrpc: '2.0',
+    id: id === undefined ? null : id,
+    error: { code, message, ...(data ? { data } : {}) },
+  }, status);
+}
+
+async function brainGetJson(env, path, timeoutMs = 8000) {
+  const bases = resolveBrainBases(env);
+  const headers = path.startsWith('/v1/agentic/') ? await folderBrainHeaders(env) : undefined;
+  for (let i = 0; i < bases.length; i++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, i === 0 ? timeoutMs : 3000);
+    try {
+      const resp = await fetch(`${bases[i]}${path}`, { signal: ctrl.signal, headers });
+      if (resp.ok) return await resp.json().catch(() => null);
+    } catch {}
+    finally { clearTimeout(timer); }
+  }
+  return null;
+}
+
+async function brainGetRaw(env, path, timeoutMs = 30000) {
+  const bases = resolveBrainBases(env);
+  const headers = path.startsWith('/v1/agentic/') ? await folderBrainHeaders(env) : undefined;
+  for (let i = 0; i < bases.length; i++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, i === 0 ? timeoutMs : 4000);
+    try {
+      const resp = await fetch(`${bases[i]}${path}`, { signal: ctrl.signal, headers });
+      if (resp.status === 507) return { status: 507 };
+      if (resp.ok) return { status: 200, bytes: new Uint8Array(await resp.arrayBuffer()) };
+    } catch {}
+    finally { clearTimeout(timer); }
+  }
+  return { status: 0 };
+}
+
+function mcpFolderFiles(args) {
+  if (!Array.isArray(args?.files)) return [];
+  const out = [];
+  let total = 0;
+  for (const f of args.files) {
+    if (out.length >= FOLDER_MAX_FILES) break;
+    const path = cleanFolderRelPath(f?.path || f?.name);
+    if (!path) continue;
+    const content = safeText(f?.content, FOLDER_MAX_FILE_CHARS);
+    if (!isTextFolderFile(path, content)) continue;
+    const bytes = content.length;
+    if (total + bytes > FOLDER_MAX_TOTAL_BYTES) break;
+    total += bytes;
+    out.push({ path, name: path.split('/').pop() || path, size: bytes, content });
+  }
+  return out;
+}
+
+async function mcpToolCall(env, name, args) {
+  const a = (args && typeof args === 'object') ? args : {};
+  let data = null;
+  try {
+    switch (name) {
+      case 'acronous.chat': {
+        const message = safeText(a.message || a.query).trim();
+        if (!message) return mcpTextResult('Please provide a message.', true);
+        const msgs = [
+          { role: 'system', content: buildEnhancedSystemPrompt(null, null, null) },
+          { role: 'user', content: message },
+        ];
+        let content = null;
+        try { content = await callOllama(msgs, env); } catch {}
+        content = cleanResponse(content || '');
+        if (!content.trim()) {
+          content = (await Promise.race([
+            safeApology('the user sent a chat message', env).catch(() => null),
+            new Promise((r) => setTimeout(() => r(null), 8000)),
+          ])) || "I couldn't generate a response right now. Please try again.";
+        }
+        return mcpTextResult(content);
+      }
+      case 'acronous.folder.analyze': {
+        const payload = {
+          folder_name: safeText(a.folder_name, 120).trim() || 'folder',
+          user_key: folderUserKey(env._quotaId),
+          files: mcpFolderFiles(a),
+          message: safeText(a.message, 4000),
+          session_id: safeText(a.session_id, 64).trim() || 'default',
+          source: 'acronous_mcp',
+        };
+        const res = await folderBrainRequest(env, '/v1/agentic/folder/analyze', payload);
+        if (res.status === 507) return mcpTextResult(STORAGE_LIMIT_MESSAGE, true);
+        if (!res.ok) return mcpTextResult("I couldn't analyze that folder right now. Please try again.", true);
+        return mcpTextResult(JSON.stringify(res.data, null, 2));
+      }
+      case 'acronous.folder.create': {
+        const prompt = safeText(a.prompt, 8000).trim();
+        if (!prompt) return mcpTextResult('Please describe the folder you want created.', true);
+        const payload = {
+          prompt,
+          folder_name: safeText(a.folder_name, 120).trim() || undefined,
+          user_key: folderUserKey(env._quotaId),
+          files: mcpFolderFiles(a),
+          existing_files: Array.isArray(a.existing_files)
+            ? a.existing_files.map((f) => safePlanRelPath(safeText(f, 400))).filter(Boolean).slice(0, 200)
+            : [],
+          session_id: safeText(a.session_id, 64).trim() || 'default',
+          source: 'acronous_mcp',
+        };
+        const res = await folderBrainRequest(env, '/v1/agentic/folder/create', payload);
+        if (res.status === 507) return mcpTextResult(STORAGE_LIMIT_MESSAGE, true);
+        if (!res.ok) return mcpTextResult("I couldn't create that folder right now. Please try again.", true);
+        return mcpTextResult(JSON.stringify(res.data, null, 2));
+      }
+      case 'acronous.folder.list': {
+        const q = `user_key=${encodeURIComponent(folderUserKey(env._quotaId))}`;
+        data = await brainGetJson(env, `/v1/agentic/folders?${q}`);
+        return data ? mcpTextResult(JSON.stringify(data, null, 2))
+          : mcpTextResult("I couldn't list VPS folders right now. Please try again.", true);
+      }
+      case 'acronous.rag.search': {
+        const query = safeText(a.query, 2000).trim();
+        if (!query) return mcpTextResult('Please provide a search query.', true);
+        data = await brainFetch(env, '/v1/rag/retrieve', {
+          query, k: a.k, source: 'acronous_mcp',
+        }, 8000);
+        return data ? mcpTextResult(JSON.stringify(data, null, 2))
+          : mcpTextResult('No knowledge base results available right now.', true);
+      }
+      case 'acronous.memory.recall': {
+        data = await brainGetJson(env, '/v1/learned/preferences', 8000);
+        return data ? mcpTextResult(JSON.stringify(data, null, 2))
+          : mcpTextResult("I couldn't recall preferences right now.", true);
+      }
+      case 'acronous.brain.info': {
+        data = await brainGetJson(env, '/v1/brain/info', 8000);
+        return data ? mcpTextResult(JSON.stringify(data, null, 2))
+          : mcpTextResult("Brain status is unavailable right now.", true);
+      }
+      case 'acronous.workflow.trigger': {
+        const platform = safeText(a.platform || a.workflow, 120).trim();
+        if (!platform) return mcpTextResult('Please provide a workflow platform.', true);
+        data = await brainFetch(env, '/v1/workflows/trigger', {
+          platform,
+          workflow_id: safeText(a.workflow_id || a.workflow, 160),
+          payload: a.payload || a.input || {},
+        }, 15000);
+        return data ? mcpTextResult(JSON.stringify(data, null, 2))
+          : mcpTextResult("I couldn't trigger that workflow right now.", true);
+      }
+      case 'acronous.agentic.run': {
+        const query = safeText(a.query || a.prompt, 8000).trim();
+        if (!query) return mcpTextResult('Please provide a prompt.', true);
+        data = await brainFetch(env, '/v1/agentic/run', {
+          query, session_id: safeText(a.session_id, 64).trim() || 'default', source: 'acronous_mcp',
+        }, 60000);
+        return data ? mcpTextResult(JSON.stringify(data, null, 2))
+          : mcpTextResult("I couldn't run that task right now.", true);
+      }
+      default:
+        return mcpTextResult(`Unknown tool: ${name}`, true);
+    }
+  } catch (e) {
+    console.error('[/v1/mcp] tool error:', e && e.message);
+    return mcpTextResult("I ran into a problem completing that tool call. Please try again.", true);
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
+    globalThis.__ACRONOUS_INTERNAL_KEY__ = env.ACRONOUS_INTERNAL_SECRET || '';
     const url = new URL(request.url);
     const path = url.pathname;
 
@@ -6303,6 +6822,14 @@ export default {
           },
           subscriptions: subs,
           api_credits: credits,
+          folder_intelligence: {
+            allowed: await folderIntelligenceAllowed(env, quotaId),
+            plans: ['ai_pro_monthly', 'ai_ultra_monthly'],
+          },
+          ...(env.ACRONOUS_BRAIN_PUBLIC_URL ? (() => {
+            const base = String(env.ACRONOUS_BRAIN_PUBLIC_URL).trim().replace(/\/$/, '');
+            return { brain_url: base, mcp_url: `${base}/v1/mcp` };
+          })() : {}),
           plans: publicCatalog(env),
           tier_quotas: TIER_QUOTAS,
           upgrade_urls: UPGRADE_URLS,
@@ -6472,12 +6999,14 @@ export default {
             JSON.stringify({ until, plan: 'pro_monthly', payment_id: paymentId, ts: Date.now() }),
             { expirationTtl: 45 * 86400 });
           env._isPro = true;
+          syncEntitlementToBrain(env, ctx, quotaId, planId, until);
           return jsonOk({ ok: true, pro: true, pro_until: until, plan: planId, upgrade_urls: UPGRADE_URLS });
         }
         const granted = await grantPlanToUser(env, quotaId, planId, paymentId);
         if (!granted) return jsonError('Unknown plan.');
         try { env._isPro = await isProUser(env, quotaId); } catch {}
         try { env._aiPlan = planId; } catch {}
+        syncEntitlementToBrain(env, ctx, quotaId, planId, granted.until);
         return jsonOk({ ok: true, pro: env._isPro, pro_until: granted.until, plan: planId, api_credits: granted.credits, upgrade_urls: UPGRADE_URLS });
       } catch (e) {
         console.error('[/v1/billing/verify] error:', e && e.message);
@@ -6525,8 +7054,10 @@ export default {
               await env.USER_MEMORY.put(`pro:${quotaId}`,
                 JSON.stringify({ until, plan: 'pro_monthly', payment_id: paymentId, via: 'webhook', ts: Date.now() }),
                 { expirationTtl: 45 * 86400 });
+              syncEntitlementToBrain(env, ctx, quotaId, planId, until);
             } else {
-              await grantPlanToUser(env, quotaId, planId, paymentId || 'webhook');
+              const granted = await grantPlanToUser(env, quotaId, planId, paymentId || 'webhook');
+              syncEntitlementToBrain(env, ctx, quotaId, planId, granted ? granted.until : Date.now() + 30 * 86400000);
             }
           }
         }
@@ -6606,6 +7137,14 @@ export default {
         currency: 'INR',
         upgrade_urls: UPGRADE_URLS,
         tier_quotas: TIER_QUOTAS,
+        folder_intelligence: {
+          allowed: false,
+          plans: ['ai_pro_monthly', 'ai_ultra_monthly'],
+        },
+        ...(env.ACRONOUS_BRAIN_PUBLIC_URL ? (() => {
+          const base = String(env.ACRONOUS_BRAIN_PUBLIC_URL).trim().replace(/\/$/, '');
+          return { brain_url: base, mcp_url: `${base}/v1/mcp` };
+        })() : {}),
         plans: publicCatalog(env),
         free: {
           chat_per_day: quotaLimit(env, 'chat'),
@@ -8170,6 +8709,290 @@ export default {
         console.error('[/v1/chat/file] error:', error);
         const apology = await safeApology('an error occurred while processing the file', env);
         return jsonOk({ response: (apology && apology.trim()) || "I ran into a problem analyzing that file. Could you try again in a moment?", session_id: sessionId || 'default', type: 'chat' });
+      }
+    }
+
+    // ── Pro/Ultra VPS-backed folder intelligence ──────────────────────────
+    // All folder data lives on the Contabo VPS (brain container), isolated by
+    // a server-derived user_key. Devices only upload text for analysis or
+    // display/download folders that were created on the VPS.
+    if (path === '/v1/folder/analyze' && request.method === 'POST') {
+      let sessionId = 'default';
+      try {
+        const gate = await requireAiFolderPlan(env, 'folder_intelligence');
+        if (gate) return gate;
+        let folderName = 'folder';
+        let message = '';
+        let files = [];
+        const ctype = request.headers.get('Content-Type') || '';
+        if (/multipart\/form-data/i.test(ctype)) {
+          const formData = await parseMultipartForm(request);
+          folderName = safeText(formData.get('folder_name'), 120).trim() || 'folder';
+          message = safeText(formData.get('message'), 8000);
+          sessionId = safeText(formData.get('session_id'), 64).trim() || 'default';
+          const entries = [...formData.getAll('files[]'), ...formData.getAll('files')];
+          let total = 0;
+          for (const file of entries) {
+            if (files.length >= FOLDER_MAX_FILES) break;
+            if (!file || typeof file.arrayBuffer !== 'function') continue;
+            const rel = cleanFolderRelPath(file.webkitRelativePath || file.name);
+            if (!rel) continue;
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            if (bytes.length > FOLDER_MAX_FILE_CHARS) continue;
+            const text = new TextDecoder().decode(bytes);
+            if (!isTextFolderFile(rel, text)) continue;
+            if (total + bytes.length > FOLDER_MAX_TOTAL_BYTES) break;
+            total += bytes.length;
+            files.push({ path: rel, name: rel.split('/').pop() || rel, size: bytes.length, content: text });
+          }
+        } else {
+          const body = await request.json().catch(() => ({}));
+          folderName = safeText(body?.folder_name, 120).trim() || 'folder';
+          message = safeText(body?.message, 8000);
+          sessionId = safeText(body?.session_id, 64).trim() || 'default';
+          const rawFiles = Array.isArray(body?.files) ? body.files : [];
+          let total = 0;
+          for (const f of rawFiles) {
+            if (files.length >= FOLDER_MAX_FILES) break;
+            const rel = cleanFolderRelPath(f?.path || f?.name);
+            if (!rel) continue;
+            const content = safeText(f?.content, FOLDER_MAX_FILE_CHARS);
+            if (!isTextFolderFile(rel, content)) continue;
+            const bytes = content.length;
+            if (total + bytes > FOLDER_MAX_TOTAL_BYTES) break;
+            total += bytes;
+            files.push({ path: rel, name: rel.split('/').pop() || rel, size: bytes, content });
+          }
+        }
+        const res = await folderBrainRequest(env, '/v1/agentic/folder/analyze', {
+          folder_name: folderName,
+          user_key: folderUserKey(env._quotaId),
+          files,
+          message,
+          session_id: sessionId,
+          source: 'acronous',
+        });
+        if (res.status === 507 || res.data?.error === 'storage_limit') return storageLimitResponse();
+        if (res.ok) {
+          return jsonOk({
+            response: safeText(res.data.response, 16000),
+            type: 'folder_analysis',
+            analysis: res.data.analysis || null,
+            ...(res.data.trace ? { trace: res.data.trace } : {}),
+            ...(res.data.usage ? { usage: res.data.usage } : {}),
+            session_id: sessionId,
+          });
+        }
+        console.error('[/v1/folder/analyze] brain unavailable');
+        const apology = await Promise.race([
+          safeApology('the user asked to analyze a folder', env).catch(() => null),
+          new Promise((r) => setTimeout(() => r(null), 8000)),
+        ]);
+        return jsonOk({
+          response: apology || "I couldn't analyze that folder right now. Please try again in a moment.",
+          type: 'folder_analysis',
+          analysis: null,
+          session_id: sessionId,
+        });
+      } catch (e) {
+        console.error('[/v1/folder/analyze] error:', e && e.message);
+        return jsonOk({
+          response: "I couldn't analyze that folder right now. Please try again in a moment.",
+          type: 'folder_analysis',
+          analysis: null,
+          session_id: sessionId || 'default',
+        });
+      }
+    }
+
+    if (path === '/v1/folder/create' && request.method === 'POST') {
+      let sessionId = 'default';
+      try {
+        const gate = await requireAiFolderPlan(env, 'folder_intelligence');
+        if (gate) return gate;
+        const body = await request.json().catch(() => ({}));
+        const prompt = safeText(body?.prompt, 8000).trim();
+        if (!prompt) return jsonError('Please describe the folder you want me to create.');
+        sessionId = safeText(body?.session_id, 64).trim() || 'default';
+        const folderName = safeText(body?.folder_name, 120).trim();
+        const existingFiles = Array.isArray(body?.existing_files)
+          ? body.existing_files.map((f) => safePlanRelPath(safeText(f, 400))).filter(Boolean).slice(0, 200)
+          : [];
+        const files = sanitizePlanForClient({
+          files: Array.isArray(body?.files) ? body.files : [],
+        }).files;
+        const res = await folderBrainRequest(env, '/v1/agentic/folder/create', {
+          prompt,
+          ...(folderName ? { folder_name: folderName } : {}),
+          user_key: folderUserKey(env._quotaId),
+          files,
+          existing_files: existingFiles,
+          session_id: sessionId,
+          source: 'acronous',
+        });
+        if (res.status === 507 || res.data?.error === 'storage_limit') return storageLimitResponse();
+        if (res.ok) {
+          return jsonOk({
+            response: safeText(res.data.response, 16000),
+            type: res.data.type || 'folder_created',
+            plan: sanitizePlanForClient(res.data.plan),
+            folder: res.data.folder || null,
+            ...(res.data.usage ? { usage: res.data.usage } : {}),
+            ...(res.data.trace ? { trace: res.data.trace } : {}),
+            session_id: sessionId,
+          });
+        }
+        console.error('[/v1/folder/create] brain unavailable');
+        const apology = await Promise.race([
+          safeApology('the user asked to create a folder', env).catch(() => null),
+          new Promise((r) => setTimeout(() => r(null), 8000)),
+        ]);
+        return jsonOk({
+          response: apology || "I couldn't create that folder right now. Please try again in a moment.",
+          type: 'error',
+          plan: null,
+          folder: null,
+          session_id: sessionId,
+        });
+      } catch (e) {
+        console.error('[/v1/folder/create] error:', e && e.message);
+        return jsonOk({
+          response: "I couldn't create that folder right now. Please try again in a moment.",
+          type: 'error',
+          plan: null,
+          folder: null,
+          session_id: sessionId || 'default',
+        });
+      }
+    }
+
+    if (path === '/v1/folder/list' && request.method === 'GET') {
+      try {
+        const gate = await requireAiFolderPlan(env, 'folder_intelligence');
+        if (gate) return gate;
+        const q = `user_key=${encodeURIComponent(folderUserKey(env._quotaId))}`;
+        const data = await brainGetJson(env, `/v1/agentic/folders?${q}`, 10000);
+        if (!data) return jsonOk({ folders: [], response: "I couldn't load your VPS folders right now.", type: 'error' });
+        return jsonOk(data);
+      } catch (e) {
+        console.error('[/v1/folder/list] error:', e && e.message);
+        return jsonOk({ folders: [], response: "I couldn't load your VPS folders right now.", type: 'error' });
+      }
+    }
+
+    if (path === '/v1/folder/file' && request.method === 'GET') {
+      try {
+        const gate = await requireAiFolderPlan(env, 'folder_intelligence');
+        if (gate) return gate;
+        const folderName = safeText(url.searchParams.get('folder_name'), 120).trim();
+        const relPath = safePlanRelPath(url.searchParams.get('path') || '');
+        if (!folderName || !relPath) return jsonError('Provide folder_name and path.');
+        const q = `user_key=${encodeURIComponent(folderUserKey(env._quotaId))}` +
+          `&folder_name=${encodeURIComponent(folderName)}&path=${encodeURIComponent(relPath)}`;
+        const data = await brainGetJson(env, `/v1/agentic/folder/file?${q}`, 10000);
+        if (!data) return jsonError("I couldn't load that file right now.");
+        return jsonOk(data);
+      } catch (e) {
+        console.error('[/v1/folder/file] error:', e && e.message);
+        return jsonError("I couldn't load that file right now.");
+      }
+    }
+
+    if (path === '/v1/folder/zip' && request.method === 'GET') {
+      try {
+        const gate = await requireAiFolderPlan(env, 'folder_intelligence');
+        if (gate) return gate;
+        const folderName = safeText(url.searchParams.get('folder_name'), 120).trim() || 'acronous-folder';
+        const q = `user_key=${encodeURIComponent(folderUserKey(env._quotaId))}` +
+          `&folder_name=${encodeURIComponent(folderName)}`;
+        const raw = await brainGetRaw(env, `/v1/agentic/folder/zip?${q}`, 60000);
+        if (raw.status === 507) return storageLimitResponse();
+        if (raw.status !== 200 || !raw.bytes || !raw.bytes.length) {
+          return jsonError("I couldn't prepare that folder download right now.", 502);
+        }
+        return new Response(raw.bytes, { status: 200, headers: binaryResponseHeaders(folderName) });
+      } catch (e) {
+        console.error('[/v1/folder/zip] error:', e && e.message);
+        return jsonError("I couldn't prepare that folder download right now.", 502);
+      }
+    }
+
+    // ── Acronous MCP endpoint (JSON-RPC 2.0, API-key authenticated) ────────
+    if (path === '/v1/mcp' && request.method === 'POST') {
+      let id = null;
+      try {
+        let mcpAuthorized = !!env._apiKeyId;
+        const staticKey = String(env.ACRONOUS_MCP_API_KEY || '').trim();
+        if (!mcpAuthorized && staticKey) {
+          const hdrKey = (request.headers.get('X-Api-Key') || request.headers.get('X-MCP-API-Key') || '').trim();
+          const auth = request.headers.get('Authorization') || '';
+          const bm = auth.match(/^Bearer\s+(.+)\s*$/);
+          const presented = hdrKey || (bm ? bm[1].trim() : '');
+          if (presented === staticKey) mcpAuthorized = true;
+        }
+        if (!mcpAuthorized) {
+          return mcpRpcError(null, -32001,
+            'Unauthorized: provide a valid Acronous API key (X-Api-Key or Bearer ak_...).', 401);
+        }
+        let body = null;
+        try { body = await request.json(); } catch { return mcpRpcError(null, -32700, 'Parse error.', 400); }
+        const handleOne = async (req) => {
+          const rid = req && typeof req === 'object' ? (req.id ?? null) : null;
+          id = rid;
+          if (!req || req.jsonrpc !== '2.0' || typeof req.method !== 'string') {
+            return mcpRpcError(rid, -32600, 'Invalid Request.');
+          }
+          if (req.method === 'initialize') {
+            return jsonOk({
+              jsonrpc: '2.0',
+              id: rid,
+              result: {
+                protocolVersion: '2024-11-05',
+                capabilities: { tools: {} },
+                serverInfo: { name: 'acronous', version: '1.0.0' },
+              },
+            });
+          }
+          if (req.method === 'notifications/initialized' || req.method === 'notifications/cancelled') {
+            return new Response(null, { status: 202, headers: { 'Access-Control-Allow-Origin': '*' } });
+          }
+          if (req.method === 'tools/list') {
+            return jsonOk({ jsonrpc: '2.0', id: rid, result: { tools: MCP_TOOLS } });
+          }
+          if (req.method === 'tools/call') {
+            const params = req.params && typeof req.params === 'object' ? req.params : {};
+            const toolName = safeText(params.name, 120);
+            const args = params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
+            if (!MCP_TOOLS.some((t) => t.name === toolName)) {
+              return mcpRpcError(rid, -32602, `Unknown tool: ${toolName}`);
+            }
+            // Spend 1 API credit per tool call (ctx.waitUntil is registered
+            // inside checkQuota BEFORE returning).
+            if (env._apiKeyId && env._quotaId && env._quotaId.startsWith('u:')) {
+              const q = await checkQuota(env, ctx, 'chat');
+              if (!q.allowed) {
+                return mcpRpcError(rid, -32002,
+                  'Out of API credits. Top up at https://acronous.com/api.html',
+                  402, { type: 'paywall', error: 'out_of_credits', upgrade_url: UPGRADE_URLS.api });
+              }
+            }
+            const result = await mcpToolCall(env, toolName, args);
+            return jsonOk({ jsonrpc: '2.0', id: rid, result });
+          }
+          return mcpRpcError(rid, -32601, `Method not found: ${req.method}`);
+        };
+        if (Array.isArray(body)) {
+          const results = await Promise.all(body.map(async (r) => {
+            const resp = await handleOne(r);
+            if (resp.status === 202) return null;
+            return resp.json().catch(() => null);
+          }));
+          return jsonOk(results.filter(Boolean));
+        }
+        return await handleOne(body);
+      } catch (e) {
+        console.error('[/v1/mcp] error:', e && e.message);
+        return mcpRpcError(id, -32603, 'Internal error.');
       }
     }
 

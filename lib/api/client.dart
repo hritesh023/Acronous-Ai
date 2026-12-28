@@ -602,6 +602,60 @@ class ApiClient {
     );
   }
 
+  // ── Pro/Ultra VPS folder intelligence ────────────────────────────────
+  // All folders are created and stored on the Contabo VPS (brain container),
+  // isolated by a server-derived user_key. HTTP 402 (plan gate) is preserved
+  // verbatim by `_checkResponse` so PaywallBus can route to PricingPage; 507
+  // (VPS storage quota) surfaces its clean message to the user.
+  Future<Map<String, dynamic>> analyzeFolder({
+    required String folderName,
+    required List<Map<String, dynamic>> files,
+    String message = '',
+    String? sessionId,
+  }) {
+    final body = <String, dynamic>{
+      'folder_name': folderName,
+      'files': files,
+      'message': message,
+    };
+    if (sessionId != null) body['session_id'] = sessionId;
+    return _post('/v1/folder/analyze', body, timeout: const Duration(minutes: 10));
+  }
+
+  /// Asks the VPS to create a real folder with generated files and returns the
+  /// full response map including `folder`, `plan`, `type` and `usage`.
+  Future<Map<String, dynamic>> createFolder({
+    required String prompt,
+    String? folderName,
+    List<String>? existingFiles,
+    List<Map<String, dynamic>>? files,
+    String? sessionId,
+  }) {
+    final body = <String, dynamic>{'prompt': prompt};
+    if (folderName != null && folderName.isNotEmpty) body['folder_name'] = folderName;
+    if (existingFiles != null) body['existing_files'] = existingFiles;
+    if (files != null) body['files'] = files;
+    if (sessionId != null) body['session_id'] = sessionId;
+    return _post('/v1/folder/create', body, timeout: const Duration(minutes: 10));
+  }
+
+  Future<Map<String, dynamic>> listVpsFolders() =>
+      _get('/v1/folder/list', timeout: const Duration(minutes: 2));
+
+  Future<Map<String, dynamic>> getVpsFolderFile(
+    String folderName,
+    String path,
+  ) =>
+      _get(
+        '/v1/folder/file?folder_name=${Uri.encodeQueryComponent(folderName)}'
+        '&path=${Uri.encodeQueryComponent(path)}',
+        timeout: const Duration(minutes: 2),
+      );
+
+  /// Direct download URL for a VPS folder ZIP stream.
+  String folderZipUrl(String folderName) =>
+      '$_baseUrl/v1/folder/zip?folder_name=${Uri.encodeQueryComponent(folderName)}';
+
   Future<Map<String, dynamic>> generateImage({
     required String prompt,
     String? sessionId,

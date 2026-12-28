@@ -356,8 +356,10 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
   Widget _buildExtrasRow(ChatProvider chat, ColorScheme cs) {
     return Container(
       padding: const EdgeInsets.only(bottom: AppDimens.paddingSM),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
+      child: Wrap(
+        alignment: WrapAlignment.center,
+        spacing: AppDimens.gapLG,
+        runSpacing: AppDimens.gapSM,
         children: [
           _ExtrasButton(
             icon: Icons.photo_library_rounded,
@@ -365,12 +367,25 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
             color: cs.secondary,
             onTap: () => chat.pickImage(ImageSource.gallery),
           ),
-          const SizedBox(width: AppDimens.gapLG),
           _ExtrasButton(
             icon: Icons.attach_file_rounded,
             label: AppStrings.filesBtn,
             color: cs.error,
             onTap: () => chat.pickFile(),
+          ),
+          _ExtrasButton(
+            icon: Icons.folder_open_rounded,
+            label: 'Folder',
+            color: cs.primary,
+            tooltip: 'Attach folder (Pro / Ultra)',
+            onTap: () => chat.pickFolder(),
+          ),
+          _ExtrasButton(
+            icon: Icons.folder_shared_outlined,
+            label: 'VPS folders',
+            color: cs.tertiary,
+            tooltip: 'Browse folders on your Acronous VPS (Pro / Ultra)',
+            onTap: () => chat.pickVpsFolder(),
           ),
         ],
       ),
@@ -420,18 +435,20 @@ class _ExtrasButton extends StatelessWidget {
   final IconData icon;
   final String label;
   final Color color;
+  final String? tooltip;
   final VoidCallback onTap;
 
   const _ExtrasButton({
     required this.icon,
     required this.label,
     required this.color,
+    this.tooltip,
     required this.onTap,
   });
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
+    Widget button = InkWell(
       borderRadius: BorderRadius.circular(10),
       onTap: onTap,
       child: Container(
@@ -458,5 +475,9 @@ class _ExtrasButton extends StatelessWidget {
         ),
       ),
     );
+    if (tooltip != null) {
+      button = Tooltip(message: tooltip!, child: button);
+    }
+    return button;
   }
 }

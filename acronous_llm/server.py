@@ -26,10 +26,11 @@ All learning is asynchronous and best-effort so it never blocks a response.
 """
 import os
 import time
+import hmac
 import logging
 import threading
 
-from fastapi import BackgroundTasks, FastAPI, Request
+from fastapi import BackgroundTasks, FastAPI, Request, Header
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Any
@@ -39,9 +40,49 @@ logger = logging.getLogger("acronous.brain")
 
 app = FastAPI(title="Acronous Shared Brain", version="1.0.0")
 
+
+@app.middleware("http")
+async def _private_brain_gate(request: Request, call_next):
+    """VPS brain is PRIVATE — never a public cloud service.
+
+    Only trusted internal callers (Cloudflare Workers, VPS api-server) that
+    present ACRONOUS_INTERNAL_SECRET may reach any brain endpoint, including
+    folder storage, traces, MCP and agentic routes. Fails closed when unset.
+    """
+    if request.url.path in ("/health", "/v1/wakeup"):
+        return await call_next(request)
+    expected = os.getenv("ACRONOUS_INTERNAL_SECRET", "")
+    try:
+        from acronous_llm.config import AcronousConfig
+        expected = expected or getattr(AcronousConfig(), "INTERNAL_SECRET", "")
+    except Exception:
+        pass
+    given = request.headers.get("x-acronous-internal-key", "")
+    if (not expected or not given
+            or not hmac.compare_digest(given.encode("utf-8", "replace"),
+                                       expected.encode("utf-8", "replace"))):
+        return JSONResponse(status_code=401, content={
+            "error": "private_brain", "type": "error",
+            "response": "The Acronous brain is a private internal service.",
+        })
+    return await call_next(request)
+
 # ── Lazily-built brain (avoids importing torch chain until first request) ─
 _brain = None
 _brain_lock = threading.Lock()
+_agentic = None
+_agentic_lock = threading.Lock()
+
+
+def _get_agentic():
+    """Lazily-build the VPS-local agentic engine (never loads on import)."""
+    global _agentic
+    with _agentic_lock:
+        if _agentic is None:
+            from acronous_llm.agentic import AcronousAgenticEngine
+            brain = get_brain()
+            _agentic = AcronousAgenticEngine(brain.core, brain)
+        return _agentic
 
 
 def get_brain():
@@ -194,6 +235,83 @@ class GenerateRequest(BaseModel):
     source: Optional[str] = "equivo"
     route_type: Optional[str] = "general_chat"
     temperature: Optional[float] = None
+
+
+# ── Agentic stack request models (extra fields ignored, no 422) ────────
+class AgenticRunRequest(BaseModel):
+    query: str = ""
+    message: str = ""
+    session_id: Optional[str] = "default"
+    context: Optional[str] = ""
+    messages: Optional[List[Dict[str, Any]]] = None
+    source: Optional[str] = "unknown"
+    api_key: Optional[str] = ""
+
+    class Config:
+        extra = "ignore"
+
+
+class FolderAnalyzeRequest(BaseModel):
+    folder_name: Optional[str] = ""
+    user_key: Optional[str] = "shared"
+    files: List[Any] = []
+    message: Optional[str] = ""
+    session_id: Optional[str] = "default"
+    source: Optional[str] = "unknown"
+
+    class Config:
+        extra = "ignore"
+
+
+class FolderPlanRequest(BaseModel):
+    prompt: str = ""
+    folder_name: Optional[str] = ""
+    user_key: Optional[str] = "shared"
+    existing_files: List[Any] = []
+    session_id: Optional[str] = "default"
+    source: Optional[str] = "unknown"
+    llm_assist: Optional[bool] = True
+
+    class Config:
+        extra = "ignore"
+
+
+class FolderCreateRequest(BaseModel):
+    prompt: Optional[str] = ""
+    folder_name: Optional[str] = ""
+    user_key: Optional[str] = "shared"
+    files: Optional[List[Dict[str, Any]]] = None
+    folders: Optional[List[str]] = None
+    existing_files: Optional[List[Any]] = None
+    session_id: Optional[str] = "default"
+    source: Optional[str] = "unknown"
+    llm_assist: Optional[bool] = True
+
+    class Config:
+        extra = "ignore"
+
+
+class WorkflowTriggerRequest(BaseModel):
+    platform: str = ""
+    workflow_id: Optional[str] = ""
+    payload: Dict[str, Any] = {}
+    webhook_path: Optional[str] = ""
+
+    class Config:
+        extra = "ignore"
+
+
+class EntitlementSyncRequest(BaseModel):
+    user_key: Optional[str] = ""
+    plan: Optional[str] = ""
+    until_ms: Optional[int] = 0
+    items: List[Dict[str, Any]] = []
+    action: Optional[str] = ""
+    api_key: Optional[str] = ""
+    credits: Optional[int] = 25
+
+    class Config:
+        extra = "ignore"
 
 
 def _start_warmup(agent):
@@ -904,14 +1022,28 @@ async def brain_info():
     """Static brain identity: Contabo VPS + Qwen routing (for clients/monitors)."""
     return {"ok": True,
             "brain": "Acronous LLM",
-            "host": "brain.acronous.com",
-            "direct": "http://167.86.104.155:11434",
-            "vps": {"display": "acronous", "host_system": "20010", "region": "EU",
-                    "ip": "167.86.104.155", "user": "root", "disk_gb": 300,
-                    "plan": "Cloud VPS 8 (2026)"},
+            "runtime": "private_contabo_vps",
+            "public_access": "via_api_gateway_only",
             "models": {"chat": "qwen3.5:2b", "code": "qwen2.5-coder:7b",
                        "fast": "qwen2.5:3b", "vision": "qwen2.5vl:7b"},
-            "loop": {"internet_quick_scan_s": 300, "self_train_s": 21600}}
+            "loop": {"internet_quick_scan_s": 300, "self_train_s": 21600},
+            "agentic": _agentic_info()}
+
+
+def _agentic_info() -> Dict[str, Any]:
+    """Additive agentic summary for /v1/brain/info — never breaks the endpoint."""
+    try:
+        caps = _get_agentic().capabilities()
+        return {
+            "enabled": caps.get("enabled", True),
+            "runtime": "vps_local",
+            "tools": caps.get("mcp_tools", []),
+            "graph_nodes": caps.get("graph_nodes", []),
+            "storage": caps.get("storage", {}),
+        }
+    except Exception as exc:
+        logger.debug("agentic info unavailable: %s", exc)
+        return {"enabled": False, "runtime": "vps_local"}
 
 
 @app.get("/v1/knowledge/graph")
@@ -1226,3 +1358,302 @@ async def vision(req: VisionRequest):
     except Exception as e:
         logger.warning("vision failed: %s", e)
     return {"safe": True, "review": False, "block": False, "categories": [], "verdict": "allow"}
+
+
+# ── Self-hosted agentic endpoints (VPS-only; no Cloudflare dependency) ──
+def _folder_gate(request: Request, user_key: str, source: str = "") -> Optional[JSONResponse]:
+    """Enforce VPS-local Pro/Ultra folder intelligence entitlements."""
+    try:
+        from acronous_llm.agentic.entitlements import FolderPaywall
+        _get_agentic().entitlements.require_folder_intelligence(
+            user_key=user_key or "shared",
+            plan_header=request.headers.get("x-acronous-plan", ""),
+            internal_key=request.headers.get("x-acronous-internal-key", ""),
+            source=source or request.headers.get("x-acronous-source", ""),
+        )
+    except FolderPaywall as exc:
+        return JSONResponse(status_code=402, content=exc.payload)
+    except Exception as exc:
+        logger.debug("folder entitlement check unavailable: %s", exc)
+    return None
+
+
+def _sync_secret_ok(request: Request) -> bool:
+    """Constant-time check for trusted billing/key sync (endpoint disabled if unset)."""
+    expected = os.getenv("ACRONOUS_SYNC_SECRET", "")
+    if not expected:
+        try:
+            from acronous_llm.config import AcronousConfig
+            expected = getattr(AcronousConfig(), "SYNC_SECRET", "")
+        except Exception:
+            expected = ""
+    if not expected:
+        return False
+    given = request.headers.get("x-acronous-sync-secret", "")
+    if not given:
+        return False
+    return hmac.compare_digest(given.encode("utf-8", "replace"),
+                               expected.encode("utf-8", "replace"))
+
+
+@app.post("/v1/agentic/run")
+async def agentic_run(req: AgenticRunRequest):
+    """Run the bounded self-hosted agentic graph (VPS Ollama + local tools)."""
+    try:
+        return _get_agentic().run_agentic(
+            req.query or req.message,
+            session_id=req.session_id or "default",
+            context=req.context or "",
+            messages=req.messages,
+            source=req.source or "unknown",
+            api_key=req.api_key or "",
+        )
+    except Exception as exc:
+        logger.exception("agentic run failed")
+        return JSONResponse(status_code=500, content={
+            "ok": False, "type": "error", "response": "I hit a snag. Try again?",
+        })
+
+
+def _effective_user_key(request: Request, body_key: str = "") -> str:
+    """Prefer the server-derived internal header over any client-supplied key."""
+    return (request.headers.get("x-acronous-user-key")
+            or body_key or "shared").strip()[:120]
+
+
+@app.post("/v1/agentic/folder/analyze")
+async def agentic_folder_analyze(req: FolderAnalyzeRequest, request: Request):
+    """Analyze inline files OR a VPS workspace folder (folder_name + user_key)."""
+    u = _effective_user_key(request, req.user_key or "")
+    gate = _folder_gate(request, u, req.source or "")
+    if gate is not None:
+        return gate
+    try:
+        return _get_agentic().analyze_folder(
+            folder_name=req.folder_name or "", files=req.files or [],
+            message=req.message or "", session_id=req.session_id or "default",
+            source=req.source or "unknown", user_key=u,
+        )
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "type": "error",
+                                                      "response": str(exc)[:200]})
+    except Exception as exc:
+        logger.exception("agentic folder analyze failed")
+        return JSONResponse(status_code=500, content={"ok": False, "type": "error",
+                                                      "response": "I hit a snag. Try again?"})
+
+
+@app.post("/v1/agentic/folder/plan")
+async def agentic_folder_plan(req: FolderPlanRequest, request: Request):
+    """Generate a safe folder plan only (no VPS disk write)."""
+    u = _effective_user_key(request, req.user_key or "")
+    gate = _folder_gate(request, u, req.source or "")
+    if gate is not None:
+        return gate
+    try:
+        return _get_agentic().plan_folder(
+            req.prompt, folder_name=req.folder_name or "",
+            existing_files=req.existing_files or [],
+            session_id=req.session_id or "default", source=req.source or "unknown",
+            user_key=u, llm_assist=bool(req.llm_assist),
+        )
+    except Exception as exc:
+        logger.exception("agentic folder plan failed")
+        return JSONResponse(status_code=500, content={"ok": False, "type": "error",
+                                                      "response": "I hit a snag. Try again?"})
+
+
+@app.post("/v1/agentic/folder/create")
+async def agentic_folder_create(req: FolderCreateRequest, request: Request):
+    """Generate a safe plan AND create the real folder + files on VPS disk."""
+    u = _effective_user_key(request, req.user_key or "")
+    gate = _folder_gate(request, u, req.source or "")
+    if gate is not None:
+        return gate
+    from acronous_llm.agentic.workspace import FolderStorageFull
+    try:
+        return _get_agentic().create_folder(
+            prompt=req.prompt or "", folder_name=req.folder_name or "",
+            user_key=u, files=req.files, folders=req.folders,
+            existing_files=req.existing_files, session_id=req.session_id or "default",
+            source=req.source or "unknown", llm_assist=bool(req.llm_assist),
+        )
+    except FolderStorageFull as exc:
+        return JSONResponse(status_code=507, content={
+            "error": "storage_limit", "response": str(exc), "type": "error",
+        })
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={
+            "error": "invalid_path", "response": str(exc)[:200], "type": "error",
+        })
+    except Exception as exc:
+        logger.exception("agentic folder create failed")
+        return JSONResponse(status_code=500, content={
+            "ok": False, "type": "error", "response": "I hit a snag. Try again?",
+        })
+
+
+@app.get("/v1/agentic/folders")
+async def agentic_folders(request: Request, user_key: str = "shared"):
+    """List VPS folders belonging to user_key."""
+    user_key = _effective_user_key(request, user_key)
+    gate = _folder_gate(request, user_key, request.headers.get("x-acronous-source", ""))
+    if gate is not None:
+        return gate
+    try:
+        ws = _get_agentic().workspace
+        u = ws.safe_user_key(user_key)
+        return {"user_key": u, "folders": ws.list_folders(u)}
+    except Exception as exc:
+        logger.debug("agentic folders failed: %s", exc)
+        return {"user_key": user_key, "folders": []}
+
+
+@app.get("/v1/agentic/folder/file")
+async def agentic_folder_file(request: Request, user_key: str = "shared",
+                              folder_name: str = "", path: str = ""):
+    """Read a single file from a VPS workspace folder."""
+    user_key = _effective_user_key(request, user_key)
+    gate = _folder_gate(request, user_key, request.headers.get("x-acronous-source", ""))
+    if gate is not None:
+        return gate
+    try:
+        content = _get_agentic().workspace.read_file(user_key, folder_name, path)
+        return {"path": path, "content": content,
+                "size": len(content.encode("utf-8", "replace"))}
+    except FileNotFoundError:
+        return JSONResponse(status_code=404, content={"error": "not_found", "path": path})
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": "invalid_path",
+                                                      "response": str(exc)[:200]})
+    except Exception as exc:
+        logger.debug("agentic folder file failed: %s", exc)
+        return JSONResponse(status_code=500, content={"error": "read_failed"})
+
+
+@app.delete("/v1/agentic/folder")
+async def agentic_folder_delete(request: Request, user_key: str = "shared",
+                                folder_name: str = ""):
+    """Delete a VPS folder and free its quota immediately."""
+    user_key = _effective_user_key(request, user_key)
+    gate = _folder_gate(request, user_key, request.headers.get("x-acronous-source", ""))
+    if gate is not None:
+        return gate
+    try:
+        ok = _get_agentic().workspace.delete_folder(user_key, folder_name)
+        return {"ok": bool(ok), "user_key": user_key, "folder_name": folder_name}
+    except Exception as exc:
+        logger.debug("agentic folder delete failed: %s", exc)
+        return {"ok": False}
+
+
+@app.get("/v1/agentic/folder/zip")
+async def agentic_folder_zip(request: Request, user_key: str = "shared",
+                             folder_name: str = ""):
+    """Stream a ZIP built on the VPS with stdlib zipfile (no client-side generation)."""
+    user_key = _effective_user_key(request, user_key)
+    gate = _folder_gate(request, user_key, request.headers.get("x-acronous-source", ""))
+    if gate is not None:
+        return gate
+    from fastapi.responses import StreamingResponse as _StreamingResponse
+    try:
+        ws = _get_agentic().workspace
+        u = ws.safe_user_key(user_key)
+        name = ws.safe_folder_name(folder_name)
+        target = ws.root / u / name
+        if not target.is_dir() or target.is_symlink():
+            return JSONResponse(status_code=404, content={"error": "folder_not_found"})
+        return _StreamingResponse(
+            ws.iter_folder_zip(u, name), media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{name}.zip"'},
+        )
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": "invalid_path",
+                                                      "response": str(exc)[:200]})
+    except Exception as exc:
+        logger.debug("agentic folder zip failed: %s", exc)
+        return JSONResponse(status_code=500, content={"error": "zip_failed"})
+
+
+@app.get("/v1/agentic/traces")
+async def agentic_traces(limit: int = 50):
+    """Nested spans, latency and token spend from the local trace log."""
+    try:
+        return _get_agentic().list_traces(limit=limit)
+    except Exception as exc:
+        logger.debug("agentic traces failed: %s", exc)
+        return []
+
+
+@app.get("/v1/agentic/capabilities")
+async def agentic_capabilities():
+    """Capability summary + VPS folder storage usage/quota stats."""
+    return _get_agentic().capabilities()
+
+
+@app.post("/v1/mcp")
+async def mcp_endpoint(request: Request,
+                       x_api_key: Optional[str] = Header(None, alias="x-api-key"),
+                       authorization: Optional[str] = Header(None)):
+    """Acronous MCP JSON-RPC 2.0 endpoint backed by VPS-local keys / SQLite."""
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={
+            "jsonrpc": "2.0", "id": None,
+            "error": {"code": -32700, "message": "Parse error"},
+        })
+    key = x_api_key or ""
+    if not key and authorization and authorization.lower().startswith("bearer "):
+        key = authorization[7:].strip()
+    ag = _get_agentic()
+    if isinstance(body, list):
+        return [ag.serve_mcp(item, api_key=key) for item in body]
+    return ag.serve_mcp(body, api_key=key)
+
+
+@app.post("/v1/workflows/trigger")
+async def agentic_workflow_trigger(req: WorkflowTriggerRequest):
+    """Trigger a self-hosted n8n / Dify / Flowise / Langflow workflow."""
+    try:
+        return _get_agentic().trigger_workflow(req.platform, req.workflow_id or "",
+                                               req.payload or {})
+    except Exception as exc:
+        logger.debug("workflow trigger failed: %s", exc)
+        return {"ok": False, "platform": req.platform, "error": "trigger_failed"}
+
+
+@app.post("/v1/agentic/entitlements/sync")
+async def agentic_entitlements_sync(req: EntitlementSyncRequest, request: Request):
+    """Trusted billing sync of folder intelligence plans (VPS-local SQLite)."""
+    if not _sync_secret_ok(request):
+        return JSONResponse(status_code=403, content={"ok": False, "error": "forbidden"})
+    ent = _get_agentic().entitlements
+    if req.items:
+        count = ent.sync_many(req.items)
+        return {"ok": True, "count": count}
+    res = ent.sync(req.user_key or "shared", req.plan or "", req.until_ms or 0)
+    return {"ok": True, "count": 1 if res.get("ok") else 0}
+
+
+@app.post("/v1/agentic/api-keys")
+async def agentic_api_keys(req: EntitlementSyncRequest, request: Request):
+    """Create or revoke VPS-local MCP API keys (no Cloudflare KV)."""
+    if not _sync_secret_ok(request):
+        return JSONResponse(status_code=403, content={"ok": False, "error": "forbidden"})
+    ent = _get_agentic().entitlements
+    if (req.action or "").lower() == "revoke" or ((req.api_key or "") and not (req.credits or 0)):
+        return {"ok": True, **ent.revoke_api_key(req.api_key or "")}
+    return {"ok": True, **ent.create_api_key(req.user_key or "shared",
+                                             credits=25 if req.credits is None else req.credits)}
+
+
+@app.get("/v1/agentic/entitlements")
+async def agentic_entitlements(request: Request, user_key: str = "shared"):
+    """Internal diagnostics for folder intelligence entitlement."""
+    try:
+        plan_header = request.headers.get("x-acronous-plan", "") if request is not None else ""
+        return _get_agentic().entitlements.status(user_key, plan_header=plan_header)
+    except Exception as exc:
+        logger.debug("agentic entitlements status failed: %s", exc)
+        return {"user_key": user_key, "plan": None, "folder_intelligence": False}

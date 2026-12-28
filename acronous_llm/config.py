@@ -34,7 +34,7 @@ class AcronousConfig:
         self.BRAIN_URL = os.getenv(
             "ACRONOUS_BRAIN_URL", "https://brain.acronous.com")
         self.BRAIN_DIRECT_URL = os.getenv(
-            "ACRONOUS_BRAIN_DIRECT_URL", "http://167.86.104.155:11434")
+            "ACRONOUS_BRAIN_DIRECT_URL", "http://brain:8000")
         # Model routing — fastest reliable model per task (Contabo 4-core CPU).
         # Measured steady state (single slot, pinned 4096 ctx):
         #   qwen3.5:2b  TTFT 0.4-1.6s  ~31-34 tok/s
@@ -154,6 +154,86 @@ class AcronousConfig:
         self.IMAGE_UNSHARP_THRESHOLD = int(os.getenv("ACRONOUS_IMAGE_UNSHARP_THRESHOLD", "1"))
         self.IMAGE_AUTO_CONTRAST_CUTOFF = float(os.getenv("ACRONOUS_IMAGE_AUTO_CONTRAST_CUTOFF", "0.005"))
         self.IMAGE_DETAIL_ENHANCE_STRENGTH = float(os.getenv("ACRONOUS_IMAGE_DETAIL_ENHANCE_STRENGTH", "0.4"))
+
+        # ── Self-hosted agentic stack (VPS-only; no Cloudflare Workers/KV) ──
+        # All inference still goes to Contabo Ollama via core.llm. Folder
+        # creation/analysis lives on VPS disk under DATA_DIR/folders with hard
+        # quotas + a 40GB free-disk floor matching SELF_TRAIN_MIN_FREE_GB.
+        self.AGENTIC_ENABLED = os.getenv("AGENTIC_ENABLED", "true").lower() == "true"
+        self.AGENTIC_MAX_STEPS = int(os.getenv("AGENTIC_MAX_STEPS", "6"))
+        self.AGENTIC_DEADLINE_S = float(os.getenv("AGENTIC_DEADLINE_S", "60"))
+        self.AGENTIC_MAX_DELEGATES = int(os.getenv("AGENTIC_MAX_DELEGATES", "2"))
+        self.AGENTIC_CONTEXT_TOKEN_BUDGET = int(os.getenv("AGENTIC_CONTEXT_TOKEN_BUDGET", "1800"))
+        self.AGENTIC_MAX_HISTORY = int(os.getenv("AGENTIC_MAX_HISTORY", "8"))
+        self.AGENTIC_TRACE_MAX = int(os.getenv("AGENTIC_TRACE_MAX", "500"))
+        self.AGENTIC_EXPORTER_TIMEOUT_S = float(os.getenv("AGENTIC_EXPORTER_TIMEOUT_S", "1.0"))
+        self.AGENTIC_HTTP_TIMEOUT_S = float(os.getenv("AGENTIC_HTTP_TIMEOUT_S", "3.0"))
+        self.AGENTIC_HTTP_ALLOWLIST = os.getenv("ACRONOUS_HTTP_ALLOWLIST", "")
+        # ── Task-aware temperature management ──
+        # Deterministic tasks avoid invention; codegen keeps the measured 0.7 /
+        # no-repeat-penalty contract; TEMPERATURE_MAX is a hard sampling ceiling.
+        self.TEMPERATURE_MAX = float(os.getenv("ACRONOUS_TEMPERATURE_MAX", "1.0"))
+        self.AGENTIC_TEMPERATURE_DETERMINISTIC = float(os.getenv("AGENTIC_TEMPERATURE_DETERMINISTIC", "0.1"))
+        self.AGENTIC_TEMPERATURE_REASONING = float(os.getenv("AGENTIC_TEMPERATURE_REASONING", "0.5"))
+        self.AGENTIC_TEMPERATURE_CREATIVE = float(os.getenv("AGENTIC_TEMPERATURE_CREATIVE", "0.7"))
+        self.AGENTIC_TEMPERATURE_CODE = float(os.getenv("AGENTIC_TEMPERATURE_CODE", "0.7"))
+        self.AGENTIC_CREW_ENABLED = os.getenv("ACRONOUS_CREW_ENABLED", "false").lower() == "true"
+        self.AGENTIC_A2A_AGENTS = os.getenv("ACRONOUS_A2A_AGENTS", "")
+        # MCP (VPS-local default; Cloudflare only if explicitly configured)
+        self.MCP_URL = os.getenv("ACRONOUS_MCP_URL", "http://brain:8000/v1/mcp")
+        self.MCP_API_KEY = os.getenv("ACRONOUS_MCP_API_KEY", "")
+        self.MCP_REQUIRED = os.getenv("ACRONOUS_MCP_REQUIRED", "false").lower() == "true"
+        # Memory adapters (local SQLite default; self-hosted opt-in)
+        self.AGENTIC_MEMORY_BACKEND = os.getenv("ACRONOUS_MEMORY_BACKEND", "local")
+        self.MEM0_HOST = os.getenv("MEM0_HOST", "")
+        self.LETTA_HOST = os.getenv("LETTA_HOST", "")
+        self.ZEP_HOST = os.getenv("ZEP_HOST", "")
+        # Vector adapters (local SQLite+NumPy default; self-hosted opt-in)
+        self.AGENTIC_VECTOR_BACKEND = os.getenv("ACRONOUS_VECTOR_BACKEND", "local")
+        self.QDRANT_URL = os.getenv("QDRANT_URL", "")
+        self.PGVECTOR_DSN = os.getenv("PGVECTOR_DSN", "")
+        self.MILVUS_HOST = os.getenv("MILVUS_HOST", "")
+        self.WEAVIATE_URL = os.getenv("WEAVIATE_URL", "")
+        self.CHROMA_HOST = os.getenv("CHROMA_HOST", "")
+        self.CHROMA_PATH = os.getenv("CHROMA_PATH", "")
+        # Observability / tracing exporters (optional, self-hosted only)
+        self.LANGFUSE_HOST = os.getenv("LANGFUSE_HOST", "")
+        self.LANGFUSE_PUBLIC_KEY = os.getenv("LANGFUSE_PUBLIC_KEY", "")
+        self.LANGFUSE_SECRET_KEY = os.getenv("LANGFUSE_SECRET_KEY", "")
+        self.PHOENIX_ENDPOINT = os.getenv("PHOENIX_ENDPOINT", "")
+        self.LOGFIRE_TOKEN = os.getenv("LOGFIRE_TOKEN", "")
+        self.LOGFIRE_URL = os.getenv("LOGFIRE_URL", "")
+        self.WANDB_BASE_URL = os.getenv("WANDB_BASE_URL", "")
+        self.WEAVE_ENDPOINT = os.getenv("WEAVE_ENDPOINT", "")
+        self.WANDB_API_KEY = os.getenv("WANDB_API_KEY", "")
+        self.LANGSMITH_ENDPOINT = os.getenv("LANGSMITH_ENDPOINT", "")
+        self.LANGSMITH_API_KEY = os.getenv("LANGSMITH_API_KEY", "")
+        # Workflow connectors (self-hosted only)
+        self.N8N_HOST = os.getenv("N8N_HOST", "")
+        self.N8N_WEBHOOK_PATH = os.getenv("N8N_WEBHOOK_PATH", "")
+        self.N8N_API_KEY = os.getenv("N8N_API_KEY", "")
+        self.DIFY_HOST = os.getenv("DIFY_HOST", "")
+        self.DIFY_API_KEY = os.getenv("DIFY_API_KEY", "")
+        self.FLOWISE_HOST = os.getenv("FLOWISE_HOST", "")
+        self.FLOWISE_API_KEY = os.getenv("FLOWISE_API_KEY", "")
+        self.LANGFLOW_HOST = os.getenv("LANGFLOW_HOST", "")
+        self.LANGFLOW_API_KEY = os.getenv("LANGFLOW_API_KEY", "")
+        # VPS folder workspace quotas (fixed 300GB disk, 40GB free floor)
+        self.FOLDER_ROOT = os.getenv("ACRONOUS_FOLDER_ROOT", "")
+        self.FOLDER_MAX_TOTAL_MB = int(os.getenv("ACRONOUS_FOLDER_MAX_TOTAL_MB", "2048"))
+        self.FOLDER_MAX_USER_MB = int(os.getenv("ACRONOUS_FOLDER_MAX_USER_MB", "256"))
+        self.FOLDER_MAX_FOLDERS_PER_USER = int(os.getenv("ACRONOUS_FOLDER_MAX_FOLDERS_PER_USER", "50"))
+        self.FOLDER_MAX_FILES_PER_FOLDER = int(os.getenv("ACRONOUS_FOLDER_MAX_FILES_PER_FOLDER", "200"))
+        self.FOLDER_MAX_FILE_BYTES = int(os.getenv("ACRONOUS_FOLDER_MAX_FILE_BYTES", "262144"))
+        self.FOLDER_MAX_NAME_CHARS = int(os.getenv("ACRONOUS_FOLDER_MAX_NAME_CHARS", "80"))
+        self.FOLDER_MAX_DEPTH = int(os.getenv("ACRONOUS_FOLDER_MAX_DEPTH", "8"))
+        self.FOLDER_MIN_FREE_GB = float(os.getenv("ACRONOUS_FOLDER_MIN_FREE_GB", "40"))
+        # VPS-local entitlements + trusted internal sync (no Cloudflare KV)
+        self.SYNC_SECRET = os.getenv("ACRONOUS_SYNC_SECRET", "")
+        self.INTERNAL_SECRET = os.getenv("ACRONOUS_INTERNAL_SECRET", "")
+        self.FOLDER_GATE = os.getenv("ACRONOUS_FOLDER_GATE", "true").lower() == "true"
+        self.FOLDER_PLANS = os.getenv("ACRONOUS_FOLDER_PLANS", "ai_pro_monthly,ai_ultra_monthly")
+        self.BILLING_STATUS_URL = os.getenv("ACRONOUS_BILLING_STATUS_URL", "")
 
     def load_env_file(self):
         env_path = self.ROOT_DIR / ".env"

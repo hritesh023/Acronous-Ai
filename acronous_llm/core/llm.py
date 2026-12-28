@@ -169,43 +169,90 @@ class LocalLLM:
         return _os.getenv("ACRONOUS_LLM_CHAT_MODEL",
                           getattr(self.config, "LLM_CHAT_MODEL", "qwen2.5:3b"))
 
-    def generate(self, prompt, system_prompt=None, stream=False, max_tokens=None, model=None):
+    def sampling_for_task(self, task="chat"):
+        """Task-aware temperature / repeat_penalty (CPU-safe, measured defaults).
+
+        Deterministic tasks (folder analysis/planning, classification, guardrails)
+        use low temperature so facts aren't invented; codegen uses 0.7 with NO
+        repeat penalty per AGENTS.md measurements; chat/reasoning keeps 0.5.
+        A hard ceiling prevents runaway sampling from destabilizing inference.
+        """
+        c = self.config
+        task = (task or "chat").lower()
+        cap = float(getattr(c, "TEMPERATURE_MAX", 1.0) or 1.0)
+        t_det = float(getattr(c, "AGENTIC_TEMPERATURE_DETERMINISTIC", 0.1))
+        t_reason = float(getattr(c, "AGENTIC_TEMPERATURE_REASONING",
+                                 getattr(c, "TEMPERATURE", 0.5)))
+        t_creative = float(getattr(c, "AGENTIC_TEMPERATURE_CREATIVE", 0.7))
+        t_code = float(getattr(c, "AGENTIC_TEMPERATURE_CODE", 0.7))
+        pen = float(getattr(c, "LLM_REPEAT_PENALTY", 1.2))
+        defaults = {
+            "deterministic": (t_det, 1.1),
+            "folder": (t_det, 1.1),
+            "plan": (t_det, 1.1),
+            "extract": (t_det, 1.1),
+            "guardrail": (0.0, 1.0),
+            "code": (t_code, 1.0),
+            "coder": (t_code, 1.0),
+            "creative": (t_creative, pen),
+            "chat": (t_reason, pen),
+            "reasoning": (t_reason, pen),
+        }
+        temp, penalty = defaults.get(task, defaults["chat"])
+        return {"temperature": max(0.0, min(float(temp), cap)),
+                "repeat_penalty": max(1.0, min(float(penalty), 1.5))}
+
+    def generate(self, prompt, system_prompt=None, stream=False, max_tokens=None,
+                 model=None, task=None, temperature=None, repeat_penalty=None):
         if system_prompt is None:
             system_prompt = SYSTEM_PROMPT
         if max_tokens is None:
             max_tokens = self.config.MAX_TOKENS
+        sampling = None
+        if task is not None or temperature is not None or repeat_penalty is not None:
+            sampling = self.sampling_for_task(task or "chat")
+            if temperature is not None:
+                cap = float(getattr(self.config, "TEMPERATURE_MAX", 1.0) or 1.0)
+                sampling["temperature"] = max(0.0, min(float(temperature), cap))
+            if repeat_penalty is not None:
+                sampling["repeat_penalty"] = max(1.0, min(float(repeat_penalty), 1.5))
         if self.backend == "openai_compat" and self._openai_client:
-            return self._generate_openai(prompt, system_prompt, stream, max_tokens, model=model)
+            return self._generate_openai(prompt, system_prompt, stream, max_tokens,
+                                         model=model, sampling=sampling)
         if self.backend == "anthropic" and self._anthropic_client:
             return self._generate_anthropic(prompt, system_prompt, max_tokens)
         logger.warning("No cloud AI backend is available.")
         return ""
 
-    def generate_stream(self, prompt, system_prompt=None, max_tokens=None):
+    def generate_stream(self, prompt, system_prompt=None, max_tokens=None, task=None):
         if system_prompt is None:
             system_prompt = SYSTEM_PROMPT
         if max_tokens is None:
             max_tokens = self.config.MAX_TOKENS
+        sampling = self.sampling_for_task(task or "chat") if task else None
         if self.backend == "openai_compat" and self._openai_client:
-            yield from self._stream_openai(prompt, system_prompt, max_tokens, model=model)
+            yield from self._stream_openai(prompt, system_prompt, max_tokens, sampling=sampling)
         elif self.backend == "anthropic" and self._anthropic_client:
             yield from self._stream_anthropic(prompt, system_prompt, max_tokens)
         else:
-            yield self.generate(prompt, system_prompt, stream=False, max_tokens=max_tokens)
+            yield self.generate(prompt, system_prompt, stream=False, max_tokens=max_tokens, task=task)
 
     # ── shared sampling / deadline policy ────────────────────────────────
-    def _sampling(self, max_tokens, ctx=None):
+    def _sampling(self, max_tokens, ctx=None, sampling=None):
         c = self.config
         ctx_size = int(getattr(c, "LLM_CONTEXT_SIZE", 2048) or 2048)
         if ctx:
             ctx_size = min(ctx_size, int(ctx))
+        base = self.sampling_for_task("chat")
+        if sampling:
+            base.update(sampling)
         # Cap the budget so a runaway loop cannot occupy the CPU for an hour.
         return {
             "num_ctx": ctx_size,
             "num_predict": max(1, int(max_tokens or 512)),
-            "temperature": getattr(c, "TEMPERATURE", 0.7),
+            "temperature": base["temperature"],
             "top_p": getattr(c, "LLM_TOP_P", 0.9),
-            "repeat_penalty": getattr(c, "LLM_REPEAT_PENALTY", 1.2),
+            "repeat_penalty": base["repeat_penalty"],
             "repeat_last_n": getattr(c, "LLM_REPEAT_LAST_N", 64),
         }
 
@@ -238,7 +285,8 @@ class LocalLLM:
             models.append(fallback)
         return models
 
-    def _generate_openai(self, prompt, system_prompt, stream=False, max_tokens=8192, model=None):
+    def _generate_openai(self, prompt, system_prompt, stream=False, max_tokens=8192,
+                         model=None, sampling=None):
         """Deadline-bounded generation with one cheap-model fallback.
 
         Against Ollama we deliberately use the NATIVE /api/chat endpoint, not
@@ -251,9 +299,9 @@ class LocalLLM:
         zero-response, which is what the user sees as "nothing happened".
         """
         if self._use_native:
-            return self._generate_native(prompt, system_prompt, max_tokens, model)
+            return self._generate_native(prompt, system_prompt, max_tokens, model, sampling=sampling)
         ctx_size = int(getattr(self.config, "LLM_CONTEXT_SIZE", 2048) or 2048)
-        options = self._sampling(max_tokens, ctx_size)
+        options = self._sampling(max_tokens, ctx_size, sampling=sampling)
         cut = self._trim(prompt, system_prompt, ctx_size)
         messages = [
             {"role": "system", "content": system_prompt},
@@ -289,7 +337,7 @@ class LocalLLM:
             raise last
         raise RuntimeError("LLM failed")
 
-    def _generate_native(self, prompt, system_prompt, max_tokens=8192, model=None):
+    def _generate_native(self, prompt, system_prompt, max_tokens=8192, model=None, sampling=None):
         """Buffered generation over Ollama's native API (non-streaming shape).
 
         Accumulates the streamed deltas internally, exactly like the worker's
@@ -298,7 +346,7 @@ class LocalLLM:
         """
         import httpx
         ctx_size = int(getattr(self.config, "LLM_CONTEXT_SIZE", 2048) or 2048)
-        options = self._sampling(max_tokens, ctx_size)
+        options = self._sampling(max_tokens, ctx_size, sampling=sampling)
         cut = self._trim(prompt, system_prompt, ctx_size)
         base = str(getattr(self.config, "LLM_API_URL", "") or self._chat_base()).rstrip("/")
         if base.endswith("/v1"):
@@ -352,7 +400,7 @@ class LocalLLM:
             raise last
         raise RuntimeError("LLM failed")
 
-    def _stream_openai(self, prompt, system_prompt, max_tokens=8192, model=None):
+    def _stream_openai(self, prompt, system_prompt, max_tokens=8192, model=None, sampling=None):
         """True token streaming (stream=True) with a first-token watchdog.
 
         Yields text deltas as Ollama produces them, so the UI paints
@@ -360,7 +408,7 @@ class LocalLLM:
         """
         import httpx
         ctx_size = int(getattr(self.config, "LLM_CONTEXT_SIZE", 2048) or 2048)
-        options = self._sampling(max_tokens, ctx_size)
+        options = self._sampling(max_tokens, ctx_size, sampling=sampling)
         cut = self._trim(prompt, system_prompt, ctx_size)
         base = str(getattr(self.config, "LLM_API_URL", "") or self._chat_base()).rstrip("/")
         if base.endswith("/v1"):
