@@ -23,9 +23,10 @@ from PIL import Image
 
 logger = logging.getLogger("acronous.vision_pipeline")
 
-MAX_EDGE = 768
-JPEG_QUALITY = 82
-TIMEOUT_S = 60
+MAX_EDGE = 384          # deep VLM downscale (vision-token prefill dominates CPU latency)
+JPEG_QUALITY = 80
+TIMEOUT_S = 300         # deep VLM is async-only on 4-core CPU (measured ~225s/image)
+FAST_EDGE = 512         # deterministic fast path (color/shape/OCR + text LLM synthesis)
 MEDICAL_TERMS = (
     "disease", "diagnos", "cancer", "tumor", "infection", "fracture",
     "x-ray", "xray", "ct scan", "mri", "biopsy", "lesion", "symptom",
@@ -70,15 +71,110 @@ def _ollama_base() -> str:
 def active_vision_model() -> str:
     try:
         from acronous_llm.model_registry import get_registry
-        return get_registry().active().get("models", {}).get("vision") or "qwen2.5vl:3b"
+        return get_registry().active().get("models", {}).get("vision") or "qwen3-vl:2b-instruct"
     except Exception:
-        return os.getenv("ACRONOUS_VISION_MODEL", "qwen2.5vl:3b")
+        return os.getenv("ACRONOUS_VISION_MODEL", "qwen3-vl:2b-instruct")
 
 
-def analyze_vision(image: Image.Image, prompt: str = "", model: Optional[str] = None) -> Dict[str, Any]:
-    """Native-route vision analysis with downscaling, timeout and safety gating."""
-    target = model or active_vision_model()
+def fast_features(image: Image.Image) -> Dict[str, Any]:
+    """Deterministic CPU image features in <1s (no VLM, no GPU)."""
+    from collections import Counter
+    try:
+        small = image.convert("RGB")
+        small.load()
+    except Exception:
+        return {"size": list(getattr(image, "size", (0, 0))), "aspect": 0,
+                "dominant_colors": [], "ocr_text": "", "detail_pct": 0,
+                "summary": "Image could not be decoded reliably; no visual features available."}
+    w, h = small.size
+    if max(w, h) > FAST_EDGE:
+        scale = FAST_EDGE / float(max(w, h))
+        small = small.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+    # Quantized dominant colors
+    q = small.quantize(colors=8).convert("RGB")
+    counts = Counter(q.getdata())
+    total = sum(counts.values()) or 1
+    colors = []
+    for (r, g, b), c in counts.most_common(5):
+        pct = round(100 * c / total, 1)
+        if pct < 3:
+            continue
+        # simple color name heuristic
+        mx, mn = max(r, g, b), min(r, g, b)
+        if mx - mn < 35:
+            name = "white/gray" if mx > 190 else "black/dark"
+        elif r >= g and r >= b:
+            name = "red/pink" if r - max(g, b) > 60 else "brown/orange"
+        elif b >= r and b >= g:
+            name = "blue/purple"
+        else:
+            name = "green/yellow"
+        colors.append({"name": name, "rgb": [r, g, b], "pct": pct})
+    # OCR (optional; graceful if tesseract/easyocr absent)
+    ocr_text = ""
+    try:
+        import pytesseract
+        ocr_text = pytesseract.image_to_string(small).strip()[:600]
+    except Exception:
+        pass
+    if not ocr_text:
+        try:
+            import easyocr
+            reader = easyocr.Reader(["en"], gpu=False)
+            ocr_text = " ".join(r[1] for r in reader.readtext(__import__("numpy").array(small)))[:600]
+        except Exception:
+            pass
+    # Simple edge/detail density (high contrast variation ~ chart/text/detail indicator)
+    gray = small.convert("L")
+    edges = gray.filter(__import__("PIL.ImageFilter", fromlist=["FIND_EDGES"]).FIND_EDGES)
+    hist = edges.histogram()
+    detail_pct = round(100 * sum(hist[40:]) / max(1, sum(hist)), 1)
+    color_str = ", ".join("{} {}%".format(c["name"], c["pct"]) for c in colors) or "none"
+    return {
+        "size": list(image.size), "aspect": round(w / max(1, h), 2),
+        "dominant_colors": colors, "ocr_text": ocr_text,
+        "detail_pct": detail_pct,
+        "summary": (
+            f"Image {w}x{h} (aspect {round(w/max(1,h),2)}). "
+            f"Dominant colors: {color_str}. "
+            f"Detail/edge density: {detail_pct}%. "
+            f"OCR text: {ocr_text[:300] if ocr_text else 'none detected'}."
+        ),
+    }
+
+
+def fast_synthesize(features: Dict[str, Any], prompt: str, medical: bool) -> Dict[str, Any]:
+    """Let the fast 2B/4B text LLM answer from deterministic features (no VLM)."""
+    disclaimer = DISCLAIMER if medical else ""
+    instruction = (
+        "Answer the user's question using ONLY the factual image features below. "
+        "Never claim to see details that are not in the features. Say 'I cannot determine that from the available features' "
+        "if the features are insufficient, especially for medical questions. Be concise (2-5 sentences)."
+    )
+    q = f"{instruction}\n\nUser question: {prompt or 'Describe this image.'}\n\nImage features:\n{features['summary']}"
+    try:
+        from acronous_llm.core.llm import LocalLLM
+        from acronous_llm.config import AcronousConfig
+        answer = LocalLLM(AcronousConfig()).generate(q, task="chat")
+    except Exception as exc:
+        logger.debug("[vision] fast synthesis failed: %s", exc)
+        answer = ""
+    if not answer:
+        answer = features["summary"]
+    return {
+        "ok": True, "mode": "fast", "description": answer,
+        "features": features, "medical_gate": medical, "disclaimer": disclaimer,
+        "abstained": "cannot determine" in answer.lower(),
+    }
+
+
+def analyze_vision(image: Image.Image, prompt: str = "", model: Optional[str] = None,
+                   mode: str = "fast") -> Dict[str, Any]:
+    """Vision analysis: fast deterministic path (default) or async deep VLM path."""
     medical = is_medical_context(prompt)
+    if mode == "fast":
+        return fast_synthesize(fast_features(image), prompt, medical)
+    target = model or active_vision_model()
     # Prefer domain-specific description, deterministic if medical context
     question = (
         "Describe visible features factually and neutrally. Do not claim a diagnosis "
@@ -98,7 +194,7 @@ def analyze_vision(image: Image.Image, prompt: str = "", model: Optional[str] = 
         "stream": True,
         "think": False,
         "keep_alive": "24h",
-        "options": {"num_ctx": 4096, "num_predict": 384, "temperature": 0.2, "top_p": 0.9},
+        "options": {"num_ctx": 2048, "num_predict": 160, "temperature": 0.2, "top_p": 0.9},
     }
     started = time.monotonic()
     parts: List[str] = []

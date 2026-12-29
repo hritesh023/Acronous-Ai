@@ -12,6 +12,7 @@
     "weights": { "quality": 0.55, "speed": 0.30, "reliability": 0.15 },
     "max_refusal_rate": 0.15,
     "auto_pull": false,
+    "vision_deep_benchmark": false,
     "auto_pull_max_per_cycle": 1,
     "benchmark_max_per_cycle": 1,
     "refresh_interval_s": 3600,
@@ -55,6 +56,15 @@
       "think": "false",
       "base_quality": 0.68,
       "vision": false
+    },
+    {
+      "match": "qwen3-vl",
+      "family": "qwen3-vl",
+      "license": "apache-2.0",
+      "think": "false",
+      "base_quality": 0.75,
+      "vision": true,
+      "role": "vision"
     },
     {
       "match": "qwen2.5vl",
@@ -176,6 +186,18 @@
       "notes": "Legacy code model (~2.6 tok/s on CPU); retained as optional specialist only."
     },
     {
+      "name": "qwen3-vl:2b-instruct",
+      "role": "vision",
+      "family": "qwen3-vl",
+      "params_b": 2.0,
+      "license": "apache-2.0",
+      "think": "false",
+      "vision": true,
+      "quality": 0.78,
+      "auto_pull": false,
+      "notes": "CPU-safe vision champion: 1.9GB, ~30s/image on 4-core CPU, <=384px downscale, native /api/chat. Pull with: ollama pull qwen3-vl:2b-instruct"
+    },
+    {
       "name": "qwen2.5vl:3b",
       "role": "vision",
       "family": "qwen2.5vl",
@@ -183,9 +205,9 @@
       "license": "apache-2.0",
       "think": "false",
       "vision": true,
-      "quality": 0.72,
+      "quality": 0.70,
       "auto_pull": false,
-      "notes": "CPU-safe vision champion (<=768px downscale, native /api/chat, think:false). Pull with: ollama pull qwen2.5vl:3b"
+      "notes": "CPU-safe fallback VLM (slower image prefill than qwen3-vl:2b)."
     },
     {
       "name": "gemma3n:e4b",
@@ -239,8 +261,8 @@
   "vision_probe": {
     "prompt": "Describe the colored shapes and any visible word in this image briefly.",
     "must_include_any": ["red", "blue", "circle", "square", "acronous"],
-    "timeout_s": 60,
-    "max_edge": 768
+    "timeout_s": 120,
+    "max_edge": 384
   },
   "probe_prompts": [
     {

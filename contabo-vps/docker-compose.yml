@@ -40,7 +40,7 @@ services:
       # MUST match OLLAMA_CONTEXT_LENGTH on the ollama service: any mismatch
       # forces a KV-cache reallocation worth 8-15s on this box.
       - OLLAMA_CONTEXT_SIZE=4096
-      - OLLAMA_VISION_MODEL=qwen2.5vl:3b
+      - OLLAMA_VISION_MODEL=qwen3-vl:2b-instruct
       - EDITOR_SERVICE_URL=http://image-service:7860
       - SEARXNG_URL=http://searxng:8080
       - ACRONOUS_BRAIN_URL=http://brain:8000
@@ -73,7 +73,7 @@ services:
       - ACRONOUS_LLM_CHAT_MODEL=qwen3.5:2b
       - ACRONOUS_LLM_CODE_MODEL=qwen3.5:4b
       - ACRONOUS_LLM_FAST_MODEL=qwen3.5:2b
-      - ACRONOUS_VISION_MODEL=qwen2.5vl:3b
+      - ACRONOUS_VISION_MODEL=qwen3-vl:2b-instruct
       # Auto-upgrading open-source model registry (local Ollama only, CPU-safe).
       # These env models are SEEDS/fallbacks; the registry benchmarks newly
       # installed Ollama tags and auto-promotes better ones. Set LOCK_* to pin.
@@ -168,7 +168,7 @@ services:
       dockerfile: Dockerfile
     environment:
       - OLLAMA_BASE_URL=http://ollama:11434
-      - OLLAMA_VISION_MODEL=qwen2.5vl:3b
+      - OLLAMA_VISION_MODEL=qwen3-vl:2b-instruct
       - OLLAMA_MODEL=qwen3.5:2b
       - PORT=7860
       # Latest open-source CPU image model (Z-Image Turbo, Apache 2.0) —

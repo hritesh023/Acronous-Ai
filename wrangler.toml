@@ -27,7 +27,7 @@ routes = [
 OLLAMA_MODEL = "qwen3.5:2b"
 OLLAMA_FAST_MODEL = "qwen3.5:2b"
 OLLAMA_CODE_MODEL = "qwen3.5:4b"
-OLLAMA_VISION_MODEL = "qwen2.5vl:3b"
+OLLAMA_VISION_MODEL = "qwen3-vl:2b-instruct"
 # Pinned to match OLLAMA_CONTEXT_LENGTH on the VPS ollama container. A
 # mismatch makes Ollama reallocate the entire KV cache (measured 8-15s of
 # dead prefill per switch) — this single value is worth more than any model

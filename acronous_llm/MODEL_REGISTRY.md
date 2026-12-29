@@ -59,14 +59,14 @@ All require `X-Acronous-Internal-Key` (injected automatically by the Worker).
 
 ## Vision auto-upgrade (CPU-safe)
 Vision candidates are marked `"vision": true` in `model_catalog.json` (e.g.
-`qwen2.5vl:3b`, multimodal `gemma3:4b`). `vision_max_params_b` is capped at 4.5
+`qwen3-vl:2b-instruct`, multimodal `gemma3:4b`). `vision_max_params_b` is capped at 4.5
 so 7B VLMs (which time out on a 4-core CPU) are blocked. On refresh, unmeasured
 vision candidates are benchmarked first with a deterministic synthetic image
 (red square, blue circle, "ACRONOUS" text) via `core/vision_pipeline.py`
-(<=768px downscale, native `/api/chat`, `think:false`, 60s timeout) and promoted
+(<=384px downscale, native `/api/chat`, `think:false`, 60s timeout) and promoted
 only if they describe the shapes/text and meet the CPU speed gate.
 
-To activate: `ollama pull qwen2.5vl:3b` on the VPS, then
+To activate: `ollama pull qwen3-vl:2b-instruct` on the VPS, then
 `POST /v1/models/refresh {"force":true,"run_benchmark":true}`.
 
 ## Adding a new open-source model

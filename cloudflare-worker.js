@@ -278,7 +278,7 @@ async function activeModels(env) {
     chat: env.OLLAMA_MODEL || DEFAULT_CHAT_MODEL,
     code: env.OLLAMA_CODE_MODEL || env.OLLAMA_MODEL || DEFAULT_CHAT_MODEL,
     fast: env.OLLAMA_FAST_MODEL || env.OLLAMA_MODEL || DEFAULT_CHAT_MODEL,
-    vision: env.OLLAMA_VISION_MODEL || 'qwen2.5vl:3b',
+    vision: env.OLLAMA_VISION_MODEL || 'qwen3-vl:2b-instruct',
   };
   try {
     for (const base of resolveBrainBases(env)) {
@@ -2910,7 +2910,7 @@ async function tryBrainVision(imageBase64, mimeType, prompt, env) {
     const dataUrl = `data:${mimeType || 'image/jpeg'};base64,${imageBase64}`;
     for (const base of resolveBrainBases(env)) {
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 65000);
+      const timer = setTimeout(() => ctrl.abort(), 120000);
       try {
         const resp = await fetch(`${base}/v1/vision/analyze`, {
           method: 'POST',
@@ -3049,7 +3049,7 @@ async function callOllamaVision(messages, env) {
     if (brainResult) return brainResult;
   }
   const active = await activeModels(env);
-  const model = active.vision || env.OLLAMA_VISION_MODEL || 'qwen2.5vl:3b';
+  const model = active.vision || env.OLLAMA_VISION_MODEL || 'qwen3-vl:2b-instruct';
   for (const ollamaUrl of bases) {
     try {
       const resp = await fetch(`${ollamaUrl}/api/chat`, {
@@ -3085,7 +3085,7 @@ async function analyzeImageWithOllamaVision(imageBase64, mimeType, editPrompt, e
     `Describe this image for editing: "${editPrompt}"`, env);
   if (brainResult) return brainResult;
   const active = await activeModels(env);
-  const model = active.vision || env.OLLAMA_VISION_MODEL || 'qwen2.5vl:3b';
+  const model = active.vision || env.OLLAMA_VISION_MODEL || 'qwen3-vl:2b-instruct';
   const messages = [{
     role: 'user',
     content: `Describe this image in detail. Focus on the subject, their clothing/attire, background, colors, and composition. The user wants to edit it: "${editPrompt}"`,

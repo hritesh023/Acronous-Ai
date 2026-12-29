@@ -167,7 +167,7 @@ class ModelRegistry:
                     or "qwen3.5:2b",
             "code": os.getenv("ACRONOUS_LLM_CODE_MODEL") or "qwen3.5:4b",
             "fast": os.getenv("ACRONOUS_LLM_FAST_MODEL") or "qwen3.5:2b",
-            "vision": os.getenv("ACRONOUS_VISION_MODEL") or "qwen2.5vl:7b",
+            "vision": os.getenv("ACRONOUS_VISION_MODEL") or "qwen3-vl:2b-instruct",
         }
 
     def _locks(self) -> Dict[str, str]:
@@ -586,7 +586,8 @@ class ModelRegistry:
                 def _needs_bench(c):
                     s = scores.get(c["name"])
                     return (not s) or (now - float(s.get("_ts") or 0)) > max_age
-                vision_candidates = [c for c in eligible if c.get("vision") and _needs_bench(c)]
+                vision_candidates = ([c for c in eligible if c.get("vision") and _needs_bench(c)]
+                                     if self.policy.get("vision_deep_benchmark", False) else [])
                 text_candidates = [c for c in eligible if _needs_bench(c)]
                 if vision_candidates:
                     target = max(vision_candidates, key=lambda c: float(c.get("quality", 0.5)))

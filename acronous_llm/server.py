@@ -1677,6 +1677,8 @@ class VisionAnalyzeRequest(BaseModel):
     image_base64: str
     prompt: str = ""
     model: Optional[str] = None
+    mode: str = "fast"      # "fast" (default, <5s CPU) | "deep" (async VLM, ~225s on 4-core CPU)
+    background: bool = False
 
 
 class DataAnalyzeRequest(BaseModel):
@@ -1698,11 +1700,26 @@ _CODE_JOBS: Dict[str, Dict[str, Any]] = {}
 _CODE_JOBS_LOCK = threading.Lock()
 
 
+_VISION_JOBS: Dict[str, Dict[str, Any]] = {}
+_VISION_JOBS_LOCK = threading.Lock()
+
+
+def _run_vision_deep(job_id: str, image, prompt: str, model: Optional[str]):
+    from acronous_llm.core.vision_pipeline import analyze_vision
+    try:
+        result = analyze_vision(image, prompt=prompt, model=model, mode="deep")
+    except Exception as exc:
+        result = {"ok": False, "error": "deep_vision_failed", "detail": str(exc)[:200]}
+    with _VISION_JOBS_LOCK:
+        _VISION_JOBS[job_id] = {"status": "done", **result}
+
+
 @app.post("/v1/vision/analyze")
 async def vision_analyze(req: VisionAnalyzeRequest):
-    """Downscale + native-route vision analysis with medical safety gate."""
+    """Fast deterministic CPU vision (<5s) or async deep VLM with medical gate."""
     import base64
     import io
+    import uuid as _uuid
     from PIL import Image
     from acronous_llm.core.vision_pipeline import analyze_vision
 
@@ -1711,11 +1728,25 @@ async def vision_analyze(req: VisionAnalyzeRequest):
         raw = raw.split(",", 1)[1]
     try:
         image = Image.open(io.BytesIO(base64.b64decode(raw)))
+        image.load()
     except Exception as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": "invalid_image", "detail": str(exc)[:120]})
-    res = analyze_vision(image, prompt=req.prompt, model=req.model)
+    mode = "deep" if str(req.mode).lower() == "deep" else "fast"
+    if mode == "deep" and req.background:
+        job_id = _uuid.uuid4().hex[:16]
+        with _VISION_JOBS_LOCK:
+            _VISION_JOBS[job_id] = {"status": "running", "mode": "deep"}
+        threading.Thread(target=_run_vision_deep, args=(job_id, image, req.prompt, req.model), daemon=True).start()
+        return {"ok": True, "job_id": job_id, "status": "running", "mode": "deep"}
+    res = analyze_vision(image, prompt=req.prompt, model=req.model, mode=mode)
     res["size_in"] = list(image.size)
     return res
+
+
+@app.get("/v1/vision/jobs/{job_id}")
+async def vision_job_status(job_id: str):
+    with _VISION_JOBS_LOCK:
+        return _VISION_JOBS.get(job_id, {"status": "not_found"})
 
 
 @app.post("/v1/data/analyze")
