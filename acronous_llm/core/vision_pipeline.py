@@ -87,6 +87,89 @@ def _color_name(r: int, g: int, b: int) -> str:
     return "green/yellow"
 
 
+def _fast_features_pil(image: Image.Image, small: Image.Image, w: int, h: int) -> Dict[str, Any]:
+    """Pillow-only fallback when NumPy is unavailable (keeps CPU vision offline-safe)."""
+    from collections import Counter
+    sw, sh = small.size
+    q = small.quantize(colors=8).convert("RGB")
+    counts = Counter(q.getdata())
+    total = sum(counts.values()) or 1
+    colors = []
+    for (r, g, b), c in counts.most_common(5):
+        pct = round(100 * c / total, 1)
+        if pct >= 3:
+            colors.append({"name": _color_name(r, g, b), "rgb": [r, g, b], "pct": pct})
+    cells = []
+    for gy in range(3):
+        for gx in range(3):
+            patch = small.crop((gx * sw // 3, gy * sh // 3,
+                                (gx + 1) * sw // 3, (gy + 1) * sh // 3))
+            mean = __import__("PIL.ImageStat", fromlist=["Stat"]).Stat(patch).mean
+            pos = ("top" if gy == 0 else "middle" if gy == 1 else "bottom") + "-" + \
+                  ("left" if gx == 0 else "center" if gx == 1 else "right")
+            cells.append(f"{pos}: {_color_name(*[int(v) for v in mean[:3]])}")
+    tiny = small.copy()
+    tiny.thumbnail((64, 64), Image.LANCZOS)
+    tw, th = tiny.size
+    pix = tiny.load()
+    xs, ys, sats = [], [], []
+    skin = 0
+    skin_total = 0
+    for y in range(th):
+        for x in range(tw):
+            r, g, b = pix[x, y]
+            if max(r, g, b) - min(r, g, b) > 65:
+                xs.append(x); ys.append(y); sats.append((r, g, b))
+            if y < th * 2 // 3 and tw // 5 <= x < tw * 4 // 5:
+                skin_total += 1
+                if (r > 95 and g > 40 and b > 20 and r > g and r > b and
+                        (r - min(g, b)) > 15 and abs(g - b) < 75):
+                    skin += 1
+    regions = []
+    if xs and len(xs) > max(10, int(tw * th * 0.04)):
+        mean = [sum(c[i] for c in sats) / len(sats) for i in range(3)]
+        regions.append({
+            "color": _color_name(*[int(v) for v in mean]),
+            "box_pct": [round(100 * min(xs) / tw), round(100 * min(ys) / th),
+                        round(100 * max(xs) / tw), round(100 * max(ys) / th)],
+            "coverage_pct": round(100 * len(xs) / float(tw * th), 1),
+        })
+    ocr_text = ""
+    try:
+        import pytesseract
+        ocr_text = pytesseract.image_to_string(small).strip()[:600]
+    except Exception:
+        pass
+    edges = small.convert("L").filter(__import__("PIL.ImageFilter", fromlist=["FIND_EDGES"]).FIND_EDGES)
+    hist = edges.histogram()
+    detail_pct = round(100 * sum(hist[40:]) / max(1, sum(hist)), 1)
+    split = max(1, sh // 2)
+    top_lum = __import__("PIL.ImageStat", fromlist=["Stat"]).Stat(small.crop((0, 0, sw, split)).convert("L")).mean[0]
+    bot_lum = __import__("PIL.ImageStat", fromlist=["Stat"]).Stat(small.crop((0, split, sw, sh)).convert("L")).mean[0]
+    lighting = ("brighter at top" if top_lum > bot_lum + 12
+                else "brighter at bottom" if bot_lum > top_lum + 12 else "even lighting")
+    has_person_hint = bool(skin_total and skin / float(skin_total) > 0.08)
+    color_str = ", ".join("{} {}%".format(c["name"], c["pct"]) for c in colors) or "none"
+    region_str = "; ".join(
+        f"{rg['color']} area covering {rg['coverage_pct']}% at box {rg['box_pct']} (x0,y0,x1,y1 as %)"
+        for rg in regions) or "none"
+    return {
+        "size": list(image.size), "aspect": round(w / max(1, h), 2),
+        "dominant_colors": colors, "regions": regions, "cells": cells,
+        "person_hint": has_person_hint, "lighting": lighting,
+        "ocr_text": ocr_text, "detail_pct": detail_pct,
+        "summary": (
+            f"Image {w}x{h} (aspect {round(w/max(1,h),2)}). "
+            f"Dominant colors: {color_str}. "
+            f"Spatial layout: {', '.join(cells)}. "
+            f"Prominent colored region: {region_str}. "
+            f"Lighting: {lighting}, {'possible person/skin tones in upper area' if has_person_hint else 'no skin-tone cluster detected'}. "
+            f"Detail/edge density: {detail_pct}%. "
+            f"OCR text: {ocr_text[:300] if ocr_text else 'none detected'}."
+        ),
+    }
+
+
 def fast_features(image: Image.Image) -> Dict[str, Any]:
     """Deterministic CPU visual features in <1s (no VLM, no GPU).
 
@@ -95,7 +178,6 @@ def fast_features(image: Image.Image) -> Dict[str, Any]:
     can write a grounded description instead of an apology.
     """
     from collections import Counter
-    import numpy as np
     try:
         small = image.convert("RGB")
         small.load()
@@ -108,6 +190,10 @@ def fast_features(image: Image.Image) -> Dict[str, Any]:
         scale = FAST_EDGE / float(max(w, h))
         small = small.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
     sw, sh = small.size
+    try:
+        import numpy as np
+    except ImportError:
+        return _fast_features_pil(image, small, w, h)
     arr = np.asarray(small, dtype=np.float32)
     # Quantized dominant colors
     q = small.quantize(colors=8).convert("RGB")
