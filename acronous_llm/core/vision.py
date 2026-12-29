@@ -31,7 +31,7 @@ class VisionEngine:
             from openai import OpenAI
             if provider == "contabo":
                 # Contabo VPS brain: in-docker http://ollama:11434/v1,
-                # direct http://167.86.104.155:11434/v1, tunnel https://brain.acronous.com/v1
+                # direct http://ollama:11434/v1, tunnel https://brain.acronous.com/v1
                 base_url = os.getenv("ACRONOUS_LLM_API_URL", "http://ollama:11434/v1")
                 self._vision_model = os.getenv("ACRONOUS_VISION_MODEL", "qwen2.5vl:7b")
             elif provider in ("openai", "groq", "together"):
@@ -58,8 +58,8 @@ class VisionEngine:
         except Exception:
             pass
 
-    def analyze_image(self, image):
-        """Analyze image — uses LLM vision if available, falls back to local ViT."""
+    def analyze_image(self, image, prompt=""):
+        """Analyze image — CPU-safe native pipeline first, then compat/ViT fallback."""
         if isinstance(image, str):
             try:
                 if image.startswith("data:image"):
@@ -70,6 +70,20 @@ class VisionEngine:
                 return {"error": "Cannot load image"}
         if not isinstance(image, Image.Image):
             image = Image.open(io.BytesIO(image))
+
+        # CPU-safe pipeline: <=768px downscale + native /api/chat + medical gate
+        try:
+            from acronous_llm.core.vision_pipeline import analyze_vision
+            vp = analyze_vision(image, prompt=prompt)
+            if vp.get("ok"):
+                results = {"format": getattr(image, 'format', None), "size": image.size,
+                           "mode": image.mode, **vp}
+                results["description"] = vp.get("description")
+                results["top_label"] = vp.get("description", "")[:100]
+                results["llm_vision"] = True
+                return results
+        except Exception as exc:
+            logger.debug("[VISION] CPU-safe pipeline unavailable: %s", exc)
 
         results = {"format": getattr(image, 'format', None), "size": image.size, "mode": image.mode}
 

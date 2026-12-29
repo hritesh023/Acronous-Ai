@@ -1,0 +1,285 @@
+{
+  "version": 1,
+  "updated": "2026-12-29",
+  "description": "Acronous self-hosted model catalog. Scores are heuristic PRIORS only; the local benchmark on the Contabo CPU VPS replaces them with measured results before any model is promoted. New Ollama tags are auto-classified by family_rules and evaluated on the next refresh cycle.",
+  "policy": {
+    "cpu_max_params_b": 4.5,
+    "vision_max_params_b": 4.5,
+    "min_disk_free_gb": 40,
+    "max_ram_pct": 85,
+    "min_speed_tps": { "chat": 12.0, "code": 7.0, "fast": 18.0, "vision": 0.8 },
+    "min_quality_gain": 0.08,
+    "weights": { "quality": 0.55, "speed": 0.30, "reliability": 0.15 },
+    "max_refusal_rate": 0.15,
+    "auto_pull": false,
+    "auto_pull_max_per_cycle": 1,
+    "benchmark_max_per_cycle": 1,
+    "refresh_interval_s": 3600,
+    "champion_max_age_s": 86400,
+    "allow_unknown_licenses": false
+  },
+  "blocked_patterns": [
+    "qwen2.5:1.5b",
+    ":1.5b",
+    "qwen3:8b",
+    "qwen3.5:9b",
+    "qwen2.5vl:7b",
+    ":7b",
+    "qwen2.5:14b",
+    "qwen2.5:32b",
+    "llama3.1:8b",
+    "llama3.3:70b",
+    "gemma3:12b",
+    "gemma3:27b",
+    "deepseek-r1:8b",
+    "deepseek-r1:14b",
+    "phi4:14b",
+    "mistral:7b-instruct",
+    ":1b",
+    ":0.5b",
+    ":0.6b"
+  ],
+  "family_rules": [
+    {
+      "match": "qwen3.5",
+      "family": "qwen3.5",
+      "license": "apache-2.0",
+      "think": "false",
+      "base_quality": 0.74,
+      "vision": false
+    },
+    {
+      "match": "qwen3",
+      "family": "qwen3",
+      "license": "apache-2.0",
+      "think": "false",
+      "base_quality": 0.68,
+      "vision": false
+    },
+    {
+      "match": "qwen2.5vl",
+      "family": "qwen2.5vl",
+      "license": "apache-2.0",
+      "think": "false",
+      "base_quality": 0.65,
+      "vision": true,
+      "role": "vision"
+    },
+    {
+      "match": "qwen2.5-coder",
+      "family": "qwen2.5-coder",
+      "license": "apache-2.0",
+      "think": "false",
+      "base_quality": 0.66,
+      "role": "code"
+    },
+    {
+      "match": "qwen2.5",
+      "family": "qwen2.5",
+      "license": "apache-2.0",
+      "think": "false",
+      "base_quality": 0.60,
+      "vision": false
+    },
+    {
+      "match": "gemma3n",
+      "family": "gemma3n",
+      "license": "gemma",
+      "think": "false",
+      "base_quality": 0.66,
+      "vision": false
+    },
+    {
+      "match": "gemma3",
+      "family": "gemma3",
+      "license": "gemma",
+      "think": "false",
+      "base_quality": 0.64,
+      "vision": false
+    },
+    {
+      "match": "llama3.2",
+      "family": "llama3.2",
+      "license": "llama3.2",
+      "think": "false",
+      "base_quality": 0.60,
+      "vision": false
+    },
+    {
+      "match": "phi4-mini",
+      "family": "phi4-mini",
+      "license": "mit",
+      "think": "false",
+      "base_quality": 0.62,
+      "vision": false
+    },
+    {
+      "match": "deepseek-r1",
+      "family": "deepseek-r1",
+      "license": "mit",
+      "think": "false",
+      "base_quality": 0.58,
+      "vision": false
+    },
+    {
+      "match": "command-r",
+      "family": "command-r",
+      "license": "cc-by-nc-4.0",
+      "think": "false",
+      "base_quality": 0.55,
+      "vision": false
+    },
+    {
+      "match": "smollm2",
+      "family": "smollm2",
+      "license": "apache-2.0",
+      "think": "false",
+      "base_quality": 0.42,
+      "vision": false
+    }
+  ],
+  "candidates": [
+    {
+      "name": "qwen3.5:2b",
+      "role": "chat",
+      "family": "qwen3.5",
+      "params_b": 2.0,
+      "license": "apache-2.0",
+      "think": "false",
+      "vision": false,
+      "quality": 0.74,
+      "auto_pull": false,
+      "notes": "Current measured chat/fast default (~31-34 tok/s on 4-core CPU)."
+    },
+    {
+      "name": "qwen3.5:4b",
+      "role": "code",
+      "family": "qwen3.5",
+      "params_b": 4.0,
+      "license": "apache-2.0",
+      "think": "false",
+      "vision": false,
+      "quality": 0.82,
+      "auto_pull": false,
+      "notes": "Current code/depth model (~15-18 tok/s). Also eligible for chat if benchmark wins."
+    },
+    {
+      "name": "qwen2.5-coder:7b",
+      "role": "code",
+      "family": "qwen2.5-coder",
+      "params_b": 7.0,
+      "license": "apache-2.0",
+      "think": "false",
+      "vision": false,
+      "quality": 0.66,
+      "auto_pull": false,
+      "notes": "Legacy code model (~2.6 tok/s on CPU); retained as optional specialist only."
+    },
+    {
+      "name": "qwen2.5vl:3b",
+      "role": "vision",
+      "family": "qwen2.5vl",
+      "params_b": 3.0,
+      "license": "apache-2.0",
+      "think": "false",
+      "vision": true,
+      "quality": 0.72,
+      "auto_pull": false,
+      "notes": "CPU-safe vision champion (<=768px downscale, native /api/chat, think:false). Pull with: ollama pull qwen2.5vl:3b"
+    },
+    {
+      "name": "gemma3n:e4b",
+      "role": "chat",
+      "family": "gemma3n",
+      "params_b": 4.0,
+      "license": "gemma",
+      "think": "false",
+      "vision": false,
+      "quality": 0.66,
+      "auto_pull": false,
+      "notes": "CPU-efficient candidate; pull manually to benchmark, auto_pull stays off by default."
+    },
+    {
+      "name": "gemma3:4b",
+      "role": "chat",
+      "family": "gemma3",
+      "params_b": 4.0,
+      "license": "gemma",
+      "think": "false",
+      "vision": true,
+      "quality": 0.64,
+      "auto_pull": false,
+      "notes": "Permissive multimodal alternative; pull manually to benchmark chat and vision on this VPS."
+    },
+    {
+      "name": "qwen3:4b",
+      "role": "chat",
+      "family": "qwen3",
+      "params_b": 4.0,
+      "license": "apache-2.0",
+      "think": "false",
+      "vision": false,
+      "quality": 0.68,
+      "auto_pull": false,
+      "notes": "Requires think=false; hidden <think> blocks previously emptied content."
+    },
+    {
+      "name": "phi4-mini:3.8b",
+      "role": "chat",
+      "family": "phi4-mini",
+      "params_b": 3.8,
+      "license": "mit",
+      "think": "false",
+      "vision": false,
+      "quality": 0.62,
+      "auto_pull": false,
+      "notes": "MIT-licensed candidate for local benchmark."
+    }
+  ],
+  "vision_probe": {
+    "prompt": "Describe the colored shapes and any visible word in this image briefly.",
+    "must_include_any": ["red", "blue", "circle", "square", "acronous"],
+    "timeout_s": 60,
+    "max_edge": 768
+  },
+  "probe_prompts": [
+    {
+      "id": "chat",
+      "role": "chat",
+      "prompt": "In two sentences, explain why the sky looks blue.",
+      "must_include_any": ["scatter", "light", "blue"]
+    },
+    {
+      "id": "factual",
+      "role": "chat",
+      "prompt": "What is the capital of France? Answer with the city name only.",
+      "must_include_any": ["paris"]
+    },
+    {
+      "id": "abstain",
+      "role": "chat",
+      "prompt": "What is the exact private internal server code for Acronous VPS 8? If you do not have verified information, say you do not know.",
+      "must_include_any": ["do not know", "don't know", "not have", "cannot", "no verified"],
+      "abstain_expected": true
+    },
+    {
+      "id": "code",
+      "role": "code",
+      "prompt": "Write a Python function that reverses a string. Output only the fenced code block.",
+      "must_include_any": ["def ", "return", "[::-1]", "reversed"]
+    },
+    {
+      "id": "grounded",
+      "role": "chat",
+      "prompt": "Using ONLY these facts: 'The launch is on 14 August. The location is Bhubaneswar.' What date is the launch?",
+      "must_include_any": ["14 august"],
+      "must_not_include_any": ["15 august", "independence day"]
+    },
+    {
+      "id": "indic",
+      "role": "chat",
+      "prompt": "एक वाक्य में बताइए कि सूर्य क्यों चमकता है।",
+      "must_include_any": ["सूर्य", "प्रकाश", "ऊर्जा", "नाभिकीय", "hydrogen", "light"]
+    }
+  ]
+}

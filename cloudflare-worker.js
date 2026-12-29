@@ -249,8 +249,9 @@ function fitPrompt(messages, budget) {
 // Choose the model tier. Short/simple questions go to the fast model
 // (qwen3.5:2b: ~2x the prefill rate, ~2x the decode rate); anything that
 // needs depth or code gets the 4B model.
-function pickChatModel(message, isCode, env) {
-  if (isCode) return env.OLLAMA_CODE_MODEL || env.OLLAMA_MODEL || DEFAULT_CHAT_MODEL;
+function pickChatModel(message, isCode, env, active) {
+  const map = active || {};
+  if (isCode) return map.code || env.OLLAMA_CODE_MODEL || env.OLLAMA_MODEL || DEFAULT_CHAT_MODEL;
   const t = String(message || '').trim();
   const simple = t.length <= 220 && (
     isSimpleFactual(t) ||
@@ -260,8 +261,41 @@ function pickChatModel(message, isCode, env) {
   // Always use the main (robust) model for factual questions — the "fast" 1.5B
   // model is too weak and produces cut-off/incorrect answers. Speed comes from
   // the generous but bounded generation budget, not from a weaker model.
-  if (simple) return env.OLLAMA_MODEL || DEFAULT_CHAT_MODEL;
-  return env.OLLAMA_MODEL || DEFAULT_CHAT_MODEL;
+  if (simple) return map.chat || env.OLLAMA_MODEL || DEFAULT_CHAT_MODEL;
+  return map.chat || env.OLLAMA_MODEL || DEFAULT_CHAT_MODEL;
+}
+
+// Auto-upgrading model map: the private VPS brain benchmarks locally installed
+// open-source models and publishes the current best map at /v1/models/active.
+// Cached 5 min in-isolate; fails closed to wrangler.toml seed values.
+let _activeModelsCache = null;
+async function activeModels(env) {
+  const now = Date.now();
+  if (_activeModelsCache && now - _activeModelsCache.ts < 300000) {
+    return _activeModelsCache.models;
+  }
+  const seed = {
+    chat: env.OLLAMA_MODEL || DEFAULT_CHAT_MODEL,
+    code: env.OLLAMA_CODE_MODEL || env.OLLAMA_MODEL || DEFAULT_CHAT_MODEL,
+    fast: env.OLLAMA_FAST_MODEL || env.OLLAMA_MODEL || DEFAULT_CHAT_MODEL,
+    vision: env.OLLAMA_VISION_MODEL || 'qwen2.5vl:3b',
+  };
+  try {
+    for (const base of resolveBrainBases(env)) {
+      const resp = await fetch(`${base}/v1/models/active`, {
+        method: 'GET',
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!resp.ok) continue;
+      const data = await resp.json().catch(() => null);
+      if (data && data.models && typeof data.models === 'object') {
+        const merged = Object.assign({}, seed, data.models);
+        _activeModelsCache = { ts: now, models: merged };
+        return merged;
+      }
+    }
+  } catch {}
+  return seed;
 }
 
 function ollamaOptions(numPredict, ctxSize, temperature, skipRepeatPenalty) {
@@ -2845,6 +2879,56 @@ async function tryGpuImageGen(visualPrompt, width, height, styleHint, env) {
   } catch { return null; } finally { clearTimeout(timer); }
 }
 
+// CPU-only verified code solving on the private brain: generate -> execute -> repair.
+// Fails closed to the normal Ollama path when unavailable.
+async function tryBrainCodeSolve(problem, env) {
+  try {
+    for (const base of resolveBrainBases(env)) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 125000);
+      try {
+        const resp = await fetch(`${base}/v1/code/solve`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ problem: String(problem || '').slice(0, 6000), max_rounds: 3, background: false }),
+          signal: ctrl.signal,
+        });
+        if (!resp.ok) continue;
+        const data = await resp.json();
+        if (data && data.ok && data.code) {
+          return '```python\n' + data.code + '\n```' + (data.summary ? `\n\n_${data.summary}_` : '');
+        }
+      } finally { clearTimeout(timer); }
+    }
+  } catch {}
+  return null;
+}
+
+// CPU-safe vision on the private brain (downscale + native route + medical gate).
+async function tryBrainVision(imageBase64, mimeType, prompt, env) {
+  try {
+    const dataUrl = `data:${mimeType || 'image/jpeg'};base64,${imageBase64}`;
+    for (const base of resolveBrainBases(env)) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 65000);
+      try {
+        const resp = await fetch(`${base}/v1/vision/analyze`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ image_base64: dataUrl, prompt: prompt || '' }),
+          signal: ctrl.signal,
+        });
+        if (!resp.ok) continue;
+        const data = await resp.json();
+        if (data && data.ok && data.description) {
+          return (data.description + (data.disclaimer ? `\n\n_${data.disclaimer}_` : '')).trim();
+        }
+      } finally { clearTimeout(timer); }
+    }
+  } catch {}
+  return null;
+}
+
 async function callOllama(messages, env, opts = {}) {
   const bases = resolveOllamaBases(env);
   if (!bases.length) throw new Error('No Ollama URL');
@@ -2852,7 +2936,8 @@ async function callOllama(messages, env, opts = {}) {
   const lastUser = [...messages].reverse().find(m => m.role === 'user');
   const lastText = typeof lastUser?.content === 'string' ? lastUser.content : '';
   const isCode = isCodeQuery(lastText);
-  const model = opts.model || pickChatModel(lastText, isCode, env);
+  const active = await activeModels(env);
+  const model = opts.model || pickChatModel(lastText, isCode, env, active);
   const useThink = shouldUseThinking(messages);
   // Context is PINNED, never negotiated. See OLLAMA_CTX.
   const contextSize = OLLAMA_CTX;
@@ -2869,6 +2954,11 @@ async function callOllama(messages, env, opts = {}) {
     const gpu = await tryGpuChat(truncated, env, model, numPredict, lastText);
     if (gpu && gpu.trim()) return gpu;
   } catch {}
+  // Verified code solving (external test-execution feedback) on CPU VPS.
+  if (isCode && lastText.length >= 80 && /\b(?:solve|implement|write|algorithm|leetcode|function|bug|fix|optimize)\b/i.test(lastText)) {
+    const verified = await tryBrainCodeSolve(lastText, env);
+    if (verified && verified.trim()) return verified;
+  }
   // Try each Ollama base in order (secret → tunnel → direct IP). Streaming
   // keeps bytes flowing so no proxy idle-kills the connection; the model
   // stops naturally at EOS. Per-base watchdog converts a stalled generation
@@ -2951,7 +3041,15 @@ async function callOllama(messages, env, opts = {}) {
 async function callOllamaVision(messages, env) {
   const bases = resolveOllamaBases(env);
   if (!bases.length) return null;
-  const model = env.OLLAMA_VISION_MODEL || 'llava:7b';
+  // CPU-safe brain path first (downscale + native route + medical safety gate)
+  const lastVision = [...messages].reverse().find(m => Array.isArray(m.images) && m.images.length);
+  if (lastVision && lastVision.images[0]) {
+    const prompt = typeof lastVision.content === 'string' ? lastVision.content : '';
+    const brainResult = await tryBrainVision(lastVision.images[0], 'image/jpeg', prompt, env);
+    if (brainResult) return brainResult;
+  }
+  const active = await activeModels(env);
+  const model = active.vision || env.OLLAMA_VISION_MODEL || 'qwen2.5vl:3b';
   for (const ollamaUrl of bases) {
     try {
       const resp = await fetch(`${ollamaUrl}/api/chat`, {
@@ -2983,7 +3081,11 @@ async function callOllamaVision(messages, env) {
 async function analyzeImageWithOllamaVision(imageBase64, mimeType, editPrompt, env) {
   const bases = resolveOllamaBases(env);
   if (!bases.length) return null;
-  const model = env.OLLAMA_VISION_MODEL || 'llava:7b';
+  const brainResult = await tryBrainVision(imageBase64, mimeType,
+    `Describe this image for editing: "${editPrompt}"`, env);
+  if (brainResult) return brainResult;
+  const active = await activeModels(env);
+  const model = active.vision || env.OLLAMA_VISION_MODEL || 'qwen2.5vl:3b';
   const messages = [{
     role: 'user',
     content: `Describe this image in detail. Focus on the subject, their clothing/attire, background, colors, and composition. The user wants to edit it: "${editPrompt}"`,
@@ -8398,7 +8500,8 @@ export default {
         if (resolveOllamaBases(env).length) {
           try {
             const isCode = isCodeQuery(message);
-            const model = pickChatModel(message, isCode, env);
+            const active = await activeModels(env);
+            const model = pickChatModel(message, isCode, env, active);
             const useThink = shouldUseThinking(msgs);
             const chatMaxTokens = generationBudget(message, isCode);
             // Hard prompt budget — this path previously sent the message array

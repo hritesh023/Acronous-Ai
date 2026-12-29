@@ -27,14 +27,10 @@ CLOUD_PROVIDERS = {
     #   direct IP: http://167.86.104.155:11434/v1
     #   tunnel   : https://brain.acronous.com/v1
     # Override with ACRONOUS_LLM_API_URL env var.
-    # Base model: qwen2.5:3b default (5.7 tok/s, reliable on 4-core CPU).
-    #   qwen2.5:3b        main chat default — fast + reliable (use this)
-    #   qwen2.5-coder:7b  code specialist
-    #   qwen3:8b          quality option only — 2.35 tok/s, caused 90s timeouts;
-    #                     enable explicitly via ACRONOUS_LLM_CHAT_MODEL=qwen3:8b
-    #   qwen2.5:7b        balanced fallback
-    #   qwen2.5:1.5b      ultra-fast, weak — avoid for chat (refuses)
-    #   qwen2.5vl:7b      vision-language
+    # Base models are SEEDS only — acronous_llm/model_registry.py discovers
+    # locally installed Ollama tags, benchmarks them on this CPU box and
+    # auto-promotes better open-source models (see model_catalog.json).
+    # Pin a role with ACRONOUS_MODEL_LOCK_CHAT|CODE|FAST|VISION if needed.
     #   llava:7b          vision fallback
     "contabo": {
         "base_url": "http://ollama:11434/v1",
@@ -151,23 +147,26 @@ class LocalLLM:
         return self.available_models
 
     def model_for_task(self, task="chat"):
-        """Pick the smartest Contabo-served model for a task.
+        """Pick the best currently active self-hosted model for a task.
 
-        chat/code/fast/vision route to Qwen variants on the Contabo VPS.
-        Falls back to the configured default when env overrides are set.
+        The model registry is the single source of truth: it auto-promotes
+        better open-source Ollama models after a local CPU benchmark, while
+        ACRONOUS_MODEL_LOCK_* / explicit registry seeds remain respected.
         """
-        import os as _os
+        from acronous_llm.model_registry import get_registry
+        active = get_registry().active().get("models") or {}
         task = (task or "chat").lower()
         if task in ("code", "coder", "programming"):
-            return _os.getenv("ACRONOUS_LLM_CODE_MODEL",
-                              getattr(self.config, "LLM_CODE_MODEL", "qwen2.5-coder:7b"))
+            return (active.get("code")
+                    or getattr(self.config, "LLM_CODE_MODEL", "qwen3.5:4b"))
         if task in ("fast", "simple", "greeting", "classify"):
-            return _os.getenv("ACRONOUS_LLM_FAST_MODEL",
-                              getattr(self.config, "LLM_FAST_MODEL", "qwen2.5:3b"))
+            return (active.get("fast")
+                    or getattr(self.config, "LLM_FAST_MODEL", "qwen3.5:2b"))
         if task in ("vision", "image", "vl"):
-            return _os.getenv("ACRONOUS_VISION_MODEL", "qwen2.5vl:7b")
-        return _os.getenv("ACRONOUS_LLM_CHAT_MODEL",
-                          getattr(self.config, "LLM_CHAT_MODEL", "qwen2.5:3b"))
+            return (active.get("vision")
+                    or getattr(self.config, "LLM_VISION_MODEL", "qwen2.5vl:7b"))
+        return (active.get("chat")
+                or getattr(self.config, "LLM_CHAT_MODEL", "qwen3.5:2b"))
 
     def sampling_for_task(self, task="chat"):
         """Task-aware temperature / repeat_penalty (CPU-safe, measured defaults).
@@ -276,13 +275,14 @@ class LocalLLM:
         return float(getattr(self.config, "LLM_DEADLINE_FIRST_TOKEN_S", 30) or 30)
 
     def _models_for(self, model):
-        models = [model] if model else [self.config.LLM_MODEL]
-        fast = os.getenv("ACRONOUS_LLM_FAST_MODEL", "") or getattr(self.config, "LLM_FAST_MODEL", "")
-        if fast and fast not in models:
-            models.append(fast)
-        fallback = os.getenv("ACRONOUS_LLM_MODEL", "") or getattr(self.config, "LLM_MODEL", "")
-        if fallback and fallback not in models:
-            models.append(fallback)
+        from acronous_llm.model_registry import get_registry
+        active = get_registry().active().get("models") or {}
+        models = [model or active.get("chat") or self.config.LLM_MODEL]
+        for candidate in (active.get("fast"), active.get("chat"),
+                          getattr(self.config, "LLM_FAST_MODEL", ""),
+                          getattr(self.config, "LLM_MODEL", "")):
+            if candidate and candidate not in models:
+                models.append(candidate)
         return models
 
     def _generate_openai(self, prompt, system_prompt, stream=False, max_tokens=8192,

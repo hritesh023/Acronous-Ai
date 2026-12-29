@@ -428,11 +428,35 @@ class ToolRegistry:
                 sp.error = result.error
             return result
 
+    # ── CPU-safe data + code handlers ─────────────────────────────────
+    def _tool_data_profile(self, args, **ctx):
+        from acronous_llm.core.data_analyzer import analyze_file, analyze_text
+        if args.get("file"):
+            return analyze_file(str(args["file"]), args.get("name"))
+        return analyze_text(str(args.get("text") or ""),
+                            str(args.get("format") or "csv"),
+                            str(args.get("name") or "dataset"))
+
+    def _tool_code_verify(self, args, **ctx):
+        from acronous_llm.core.code_runner import verify_solution
+        return verify_solution(str(args.get("code") or ""),
+                               str(args.get("test_code") or ""),
+                               args.get("cases"))
+
     # ── built-in handlers ─────────────────────────────────────────────
     def _register_builtins(self):
         def _schema(**props):
             return {"type": "object", "properties": props, "additionalProperties": True}
 
+        self.register(ToolSpec(
+            name="data_profile", description="Profile CSV/TSV/JSON tabular data with deterministic CPU statistics",
+            input_schema=_schema(text={"type": "string"}, format={"type": "string"},
+                                 file={"type": "string"}, name={"type": "string"}),
+            category="data"), self._tool_data_profile)
+        self.register(ToolSpec(
+            name="code_verify", description="Run Python code in a restricted sandbox against test cases",
+            input_schema=_schema(code={"type": "string"}, test_code={"type": "string"},
+                                 cases={"type": "array"}), category="code"), self._tool_code_verify)
         self.register(ToolSpec(
             name="rag_search", description="Search learned RAG knowledge on the VPS",
             input_schema=_schema(query={"type": "string"}, k={"type": "integer"}),

@@ -46,6 +46,15 @@ class AcronousConfig:
         self.LLM_CHAT_MODEL = os.getenv("ACRONOUS_LLM_CHAT_MODEL", "qwen3.5:2b")
         self.LLM_CODE_MODEL = os.getenv("ACRONOUS_LLM_CODE_MODEL", "qwen2.5-coder:7b")
         self.LLM_FAST_MODEL = os.getenv("ACRONOUS_LLM_FAST_MODEL", "qwen3.5:2b")
+        # ── Auto-upgrading model registry (self-hosted Ollama only) ──
+        # These are SEED / fallback values. When ACRONOUS_MODEL_AUTO_SELECT=true
+        # (default), the local benchmark-driven registry in model_registry.py
+        # promotes better open-source models automatically; explicit env models
+        # and ACRONOUS_MODEL_LOCK_* overrides always win.
+        self.MODEL_AUTO_SELECT = os.getenv("ACRONOUS_MODEL_AUTO_SELECT", "true").lower() == "true"
+        self.MODEL_AUTO_PULL = os.getenv("ACRONOUS_MODEL_AUTO_PULL", "false").lower() == "true"
+        self.MODEL_REFRESH_INTERVAL_S = int(os.getenv("ACRONOUS_MODEL_REFRESH_INTERVAL_S", "3600"))
+        self.MODEL_OLLAMA_URL = os.getenv("ACRONOUS_MODEL_OLLAMA_URL", "")
         # ── Self-training (auto-learn from internet + self fine-tune loop) ──
         # Resource-safe by design: 24GB RAM / 300GB disk caps are ENFORCED.
         # The brain gets smarter daily via bounded RAG/memory/JSONL growth

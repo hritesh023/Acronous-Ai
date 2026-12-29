@@ -9,7 +9,11 @@ routes = [
 ]
 
 [vars]
-# ── Model routing (measured on Contabo 4-core CPU, 2026-09) ────────────────
+# ── Model routing (seed / fallback values) ─────────────────────────────────
+# These are SEEDS only. The private VPS brain benchmarks locally installed
+# open-source Ollama models and publishes the current best map at
+# /v1/models/active; the Worker caches it for 5 min and falls back to these
+# values if the brain is unreachable. Pin with ACRONOUS_MODEL_LOCK_* on the VPS.
 # qwen3.5 (hybrid Gated-DeltaNet) is both faster and smarter than the qwen2.5
 # line at the same footprint. Steady-state, single slot, pinned 4096 ctx:
 #   qwen3.5:2b  TTFT 0.4-1.6s   ~31-34 tok/s   -> default chat (2x faster)
@@ -23,7 +27,7 @@ routes = [
 OLLAMA_MODEL = "qwen3.5:2b"
 OLLAMA_FAST_MODEL = "qwen3.5:2b"
 OLLAMA_CODE_MODEL = "qwen3.5:4b"
-OLLAMA_VISION_MODEL = "qwen2.5vl:7b"
+OLLAMA_VISION_MODEL = "qwen2.5vl:3b"
 # Pinned to match OLLAMA_CONTEXT_LENGTH on the VPS ollama container. A
 # mismatch makes Ollama reallocate the entire KV cache (measured 8-15s of
 # dead prefill per switch) — this single value is worth more than any model
