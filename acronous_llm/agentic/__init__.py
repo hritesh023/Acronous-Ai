@@ -11,11 +11,10 @@ CAPABILITY_SUMMARY = {
     "graph": ["plan", "assemble_context", "delegate", "tool_loop", "reflect", "respond"],
     "tools": [
         "rag_search", "memory_recall", "memory_save", "web_search",
-        "folder_inspect", "folder_plan", "folder_create", "folder_list",
-        "acronous.folder.create", "acronous.folder.list",
+        "folder_inspect", "acronous.folder.analyze",
         "http_fetch", "mcp_call", "workflow_trigger", "summarize",
     ],
-    "storage": "DATA_DIR/folders (bounded, LRU-pruned, 40GB free-disk floor)",
+    "storage": "No public folder storage; runtime state only in DATA_DIR/agentic",
     "traces": "DATA_DIR/agentic/traces.jsonl + optional self-hosted exporters",
     "memory": "DATA_DIR/agentic/memory.db + optional Mem0/Letta/Zep",
     "vector": "DATA_DIR/agentic/vectors.db + optional Qdrant/pgvector/Milvus/Weaviate/Chroma",

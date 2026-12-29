@@ -47,7 +47,7 @@ async def _private_brain_gate(request: Request, call_next):
 
     Only trusted internal callers (Cloudflare Workers, VPS api-server) that
     present ACRONOUS_INTERNAL_SECRET may reach any brain endpoint, including
-    folder storage, traces, MCP and agentic routes. Fails closed when unset.
+    traces, memory, MCP and agentic routes. Fails closed when unset.
     """
     if request.url.path in ("/health", "/v1/wakeup"):
         return await call_next(request)
@@ -258,34 +258,6 @@ class FolderAnalyzeRequest(BaseModel):
     message: Optional[str] = ""
     session_id: Optional[str] = "default"
     source: Optional[str] = "unknown"
-
-    class Config:
-        extra = "ignore"
-
-
-class FolderPlanRequest(BaseModel):
-    prompt: str = ""
-    folder_name: Optional[str] = ""
-    user_key: Optional[str] = "shared"
-    existing_files: List[Any] = []
-    session_id: Optional[str] = "default"
-    source: Optional[str] = "unknown"
-    llm_assist: Optional[bool] = True
-
-    class Config:
-        extra = "ignore"
-
-
-class FolderCreateRequest(BaseModel):
-    prompt: Optional[str] = ""
-    folder_name: Optional[str] = ""
-    user_key: Optional[str] = "shared"
-    files: Optional[List[Dict[str, Any]]] = None
-    folders: Optional[List[str]] = None
-    existing_files: Optional[List[Any]] = None
-    session_id: Optional[str] = "default"
-    source: Optional[str] = "unknown"
-    llm_assist: Optional[bool] = True
 
     class Config:
         extra = "ignore"
@@ -1025,7 +997,7 @@ async def brain_info():
             "runtime": "private_contabo_vps",
             "public_access": "via_api_gateway_only",
             "models": {"chat": "qwen3.5:2b", "code": "qwen2.5-coder:7b",
-                       "fast": "qwen2.5:3b", "vision": "qwen2.5vl:7b"},
+                       "fast": "qwen2.5:3b", "vision": "qwen3-vl:2b-instruct"},
             "loop": {"internet_quick_scan_s": 300, "self_train_s": 21600},
             "agentic": _agentic_info()}
 
@@ -1039,7 +1011,6 @@ def _agentic_info() -> Dict[str, Any]:
             "runtime": "vps_local",
             "tools": caps.get("mcp_tools", []),
             "graph_nodes": caps.get("graph_nodes", []),
-            "storage": caps.get("storage", {}),
         }
     except Exception as exc:
         logger.debug("agentic info unavailable: %s", exc)
@@ -1423,7 +1394,7 @@ def _effective_user_key(request: Request, body_key: str = "") -> str:
 
 @app.post("/v1/agentic/folder/analyze")
 async def agentic_folder_analyze(req: FolderAnalyzeRequest, request: Request):
-    """Analyze inline files OR a VPS workspace folder (folder_name + user_key)."""
+    """Analyze inline text/code files in-memory (read-only, no VPS storage)."""
     u = _effective_user_key(request, req.user_key or "")
     gate = _folder_gate(request, u, req.source or "")
     if gate is not None:
@@ -1443,138 +1414,7 @@ async def agentic_folder_analyze(req: FolderAnalyzeRequest, request: Request):
                                                       "response": "I hit a snag. Try again?"})
 
 
-@app.post("/v1/agentic/folder/plan")
-async def agentic_folder_plan(req: FolderPlanRequest, request: Request):
-    """Generate a safe folder plan only (no VPS disk write)."""
-    u = _effective_user_key(request, req.user_key or "")
-    gate = _folder_gate(request, u, req.source or "")
-    if gate is not None:
-        return gate
-    try:
-        return _get_agentic().plan_folder(
-            req.prompt, folder_name=req.folder_name or "",
-            existing_files=req.existing_files or [],
-            session_id=req.session_id or "default", source=req.source or "unknown",
-            user_key=u, llm_assist=bool(req.llm_assist),
-        )
-    except Exception as exc:
-        logger.exception("agentic folder plan failed")
-        return JSONResponse(status_code=500, content={"ok": False, "type": "error",
-                                                      "response": "I hit a snag. Try again?"})
-
-
-@app.post("/v1/agentic/folder/create")
-async def agentic_folder_create(req: FolderCreateRequest, request: Request):
-    """Generate a safe plan AND create the real folder + files on VPS disk."""
-    u = _effective_user_key(request, req.user_key or "")
-    gate = _folder_gate(request, u, req.source or "")
-    if gate is not None:
-        return gate
-    from acronous_llm.agentic.workspace import FolderStorageFull
-    try:
-        return _get_agentic().create_folder(
-            prompt=req.prompt or "", folder_name=req.folder_name or "",
-            user_key=u, files=req.files, folders=req.folders,
-            existing_files=req.existing_files, session_id=req.session_id or "default",
-            source=req.source or "unknown", llm_assist=bool(req.llm_assist),
-        )
-    except FolderStorageFull as exc:
-        return JSONResponse(status_code=507, content={
-            "error": "storage_limit", "response": str(exc), "type": "error",
-        })
-    except ValueError as exc:
-        return JSONResponse(status_code=400, content={
-            "error": "invalid_path", "response": str(exc)[:200], "type": "error",
-        })
-    except Exception as exc:
-        logger.exception("agentic folder create failed")
-        return JSONResponse(status_code=500, content={
-            "ok": False, "type": "error", "response": "I hit a snag. Try again?",
-        })
-
-
-@app.get("/v1/agentic/folders")
-async def agentic_folders(request: Request, user_key: str = "shared"):
-    """List VPS folders belonging to user_key."""
-    user_key = _effective_user_key(request, user_key)
-    gate = _folder_gate(request, user_key, request.headers.get("x-acronous-source", ""))
-    if gate is not None:
-        return gate
-    try:
-        ws = _get_agentic().workspace
-        u = ws.safe_user_key(user_key)
-        return {"user_key": u, "folders": ws.list_folders(u)}
-    except Exception as exc:
-        logger.debug("agentic folders failed: %s", exc)
-        return {"user_key": user_key, "folders": []}
-
-
-@app.get("/v1/agentic/folder/file")
-async def agentic_folder_file(request: Request, user_key: str = "shared",
-                              folder_name: str = "", path: str = ""):
-    """Read a single file from a VPS workspace folder."""
-    user_key = _effective_user_key(request, user_key)
-    gate = _folder_gate(request, user_key, request.headers.get("x-acronous-source", ""))
-    if gate is not None:
-        return gate
-    try:
-        content = _get_agentic().workspace.read_file(user_key, folder_name, path)
-        return {"path": path, "content": content,
-                "size": len(content.encode("utf-8", "replace"))}
-    except FileNotFoundError:
-        return JSONResponse(status_code=404, content={"error": "not_found", "path": path})
-    except ValueError as exc:
-        return JSONResponse(status_code=400, content={"error": "invalid_path",
-                                                      "response": str(exc)[:200]})
-    except Exception as exc:
-        logger.debug("agentic folder file failed: %s", exc)
-        return JSONResponse(status_code=500, content={"error": "read_failed"})
-
-
-@app.delete("/v1/agentic/folder")
-async def agentic_folder_delete(request: Request, user_key: str = "shared",
-                                folder_name: str = ""):
-    """Delete a VPS folder and free its quota immediately."""
-    user_key = _effective_user_key(request, user_key)
-    gate = _folder_gate(request, user_key, request.headers.get("x-acronous-source", ""))
-    if gate is not None:
-        return gate
-    try:
-        ok = _get_agentic().workspace.delete_folder(user_key, folder_name)
-        return {"ok": bool(ok), "user_key": user_key, "folder_name": folder_name}
-    except Exception as exc:
-        logger.debug("agentic folder delete failed: %s", exc)
-        return {"ok": False}
-
-
-@app.get("/v1/agentic/folder/zip")
-async def agentic_folder_zip(request: Request, user_key: str = "shared",
-                             folder_name: str = ""):
-    """Stream a ZIP built on the VPS with stdlib zipfile (no client-side generation)."""
-    user_key = _effective_user_key(request, user_key)
-    gate = _folder_gate(request, user_key, request.headers.get("x-acronous-source", ""))
-    if gate is not None:
-        return gate
-    from fastapi.responses import StreamingResponse as _StreamingResponse
-    try:
-        ws = _get_agentic().workspace
-        u = ws.safe_user_key(user_key)
-        name = ws.safe_folder_name(folder_name)
-        target = ws.root / u / name
-        if not target.is_dir() or target.is_symlink():
-            return JSONResponse(status_code=404, content={"error": "folder_not_found"})
-        return _StreamingResponse(
-            ws.iter_folder_zip(u, name), media_type="application/zip",
-            headers={"Content-Disposition": f'attachment; filename="{name}.zip"'},
-        )
-    except ValueError as exc:
-        return JSONResponse(status_code=400, content={"error": "invalid_path",
-                                                      "response": str(exc)[:200]})
-    except Exception as exc:
-        logger.debug("agentic folder zip failed: %s", exc)
-        return JSONResponse(status_code=500, content={"error": "zip_failed"})
-
-
+@app.get("/v1/agentic/traces")
 @app.get("/v1/agentic/traces")
 async def agentic_traces(limit: int = 50):
     """Nested spans, latency and token spend from the local trace log."""
@@ -1587,7 +1427,7 @@ async def agentic_traces(limit: int = 50):
 
 @app.get("/v1/agentic/capabilities")
 async def agentic_capabilities():
-    """Capability summary + VPS folder storage usage/quota stats."""
+    """Capability summary."""
     return _get_agentic().capabilities()
 
 
@@ -1677,7 +1517,7 @@ class VisionAnalyzeRequest(BaseModel):
     image_base64: str
     prompt: str = ""
     model: Optional[str] = None
-    mode: str = "fast"      # "fast" (default, <5s CPU) | "deep" (async VLM, ~225s on 4-core CPU)
+    mode: str = "fast"      # "fast" (default, <5s CPU features + text LLM) | "deep" (opt-in VLM, use background=true)
     background: bool = False
 
 
@@ -1731,7 +1571,7 @@ async def vision_analyze(req: VisionAnalyzeRequest):
         image.load()
     except Exception as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": "invalid_image", "detail": str(exc)[:120]})
-    mode = "deep" if str(req.mode).lower() == "deep" else "fast"
+    mode = "fast" if str(req.mode).lower() == "fast" else "deep"
     if mode == "deep" and req.background:
         job_id = _uuid.uuid4().hex[:16]
         with _VISION_JOBS_LOCK:
@@ -1739,6 +1579,14 @@ async def vision_analyze(req: VisionAnalyzeRequest):
         threading.Thread(target=_run_vision_deep, args=(job_id, image, req.prompt, req.model), daemon=True).start()
         return {"ok": True, "job_id": job_id, "status": "running", "mode": "deep"}
     res = analyze_vision(image, prompt=req.prompt, model=req.model, mode=mode)
+    # Never fall back to an apology: if the VLM is temporarily unavailable,
+    # answer from deterministic CPU features + the text LLM instead.
+    if not res.get("ok") and mode == "deep":
+        fast = analyze_vision(image, prompt=req.prompt, mode="fast")
+        if fast.get("ok"):
+            fast["deep_vision_error"] = res.get("error")
+            fast["fallback"] = "fast_features"
+            res = fast
     res["size_in"] = list(image.size)
     return res
 
@@ -1751,7 +1599,7 @@ async def vision_job_status(job_id: str):
 
 @app.post("/v1/data/analyze")
 async def data_analyze(req: DataAnalyzeRequest):
-    """Deterministic CPU dataset profiling (CSV/TSV/JSON text or VPS folder file)."""
+    """Deterministic CPU dataset profiling (CSV/TSV/JSON text)."""
     import os
     from acronous_llm.core.data_analyzer import analyze_file, analyze_text
 

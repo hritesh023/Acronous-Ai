@@ -174,7 +174,7 @@ def analyze_text(text: str, fmt: str = "csv", name: str = "dataset") -> Dict[str
 
 
 def analyze_file(path: str, name: Optional[str] = None) -> Dict[str, Any]:
-    """Profile a local CSV/TSV/JSON file inside the VPS DATA_DIR folder workspace."""
+    """Profile a local CSV/TSV/JSON file inside the VPS DATA_DIR."""
     import os
     p = os.path.abspath(str(path or ""))
     if not os.path.isfile(p) or os.path.getsize(p) > MAX_BYTES:

@@ -2335,7 +2335,11 @@ app.all(/^\/v1\/(agentic(?:\/.*)?|mcp)$/, (req, res) => {
 });
 
 // /v1/folder/* — VPS-native folder API (Pro/Ultra only), maps to brain workspace
+// Only read-only inline folder analysis is exposed; no VPS folder storage APIs.
 app.all(/^\/v1\/folder(?:\/.*)?$/, async (req, res) => {
+  if (req.path !== '/v1/folder/analyze') {
+    return jsonOk(res, { error: 'not_found', response: 'This endpoint is no longer available.' }, 404);
+  }
   const userKey = vpsUserKey(req);
   const plan = await vpsPlanFor(req, userKey);
   if (!FOLDER_PRO_PLANS.has(plan)) {
@@ -2343,13 +2347,10 @@ app.all(/^\/v1\/folder(?:\/.*)?$/, async (req, res) => {
       type: 'paywall', error: 'quota_exceeded', feature: 'folder_intelligence',
       product: 'acronous_ai', plan_required: 'ai_pro_monthly',
       upgrade_url: 'https://acronous.com/pricing.html#ai',
-      response: 'AI folder creation and analysis is included with Acronous AI Pro (₹999/mo) and Ultra (₹2499/mo).',
+      response: 'AI folder analysis is included with Acronous AI Pro (₹999/mo) and Ultra (₹2499/mo).',
     }, 402);
   }
-  const suffix = req.path === '/v1/folder/list'
-    ? '/v1/agentic/folders'
-    : req.path.replace(/^\/v1\/folder/, '/v1/agentic/folder');
-  return proxyToBrain(req, res, suffix, { timeoutMs: 300000, plan, userKey });
+  return proxyToBrain(req, res, '/v1/agentic/folder/analyze', { timeoutMs: 300000, plan, userKey });
 });
 
 // SPA fallback

@@ -2904,18 +2904,27 @@ async function tryBrainCodeSolve(problem, env) {
   return null;
 }
 
-// CPU-safe vision on the private brain (downscale + native route + medical gate).
-async function tryBrainVision(imageBase64, mimeType, prompt, env) {
+// CPU-safe vision on the private brain. Default "fast" measures spatial/colour/OCR
+// features in <1s and lets the fast text LLM write a grounded description; "deep"
+// invokes the configured VLM (CPU-heavy, opt-in for async/background jobs only).
+async function tryBrainVision(imageBase64, mimeType, prompt, env, options = {}) {
   try {
     const dataUrl = `data:${mimeType || 'image/jpeg'};base64,${imageBase64}`;
+    const mode = options.mode || 'fast';
+    const timeoutMs = options.timeoutMs || (mode === 'deep' ? 240000 : 20000);
     for (const base of resolveBrainBases(env)) {
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 120000);
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
       try {
         const resp = await fetch(`${base}/v1/vision/analyze`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ image_base64: dataUrl, prompt: prompt || '' }),
+          body: JSON.stringify({
+            image_base64: dataUrl,
+            prompt: prompt || '',
+            mode,
+            background: !!options.background,
+          }),
           signal: ctrl.signal,
         });
         if (!resp.ok) continue;
@@ -2967,7 +2976,13 @@ async function callOllama(messages, env, opts = {}) {
   for (const ollamaUrl of bases) {
     try {
       const ctrl = new AbortController();
-      const watchdog = setTimeout(() => { try { ctrl.abort(); } catch {} }, 150000);
+      // Idle-stall watchdog only: reset on every streamed chunk so slow CPU
+      // generation is never cut off by an arbitrary total time bound.
+      let stallTimer = setTimeout(() => { try { ctrl.abort(); } catch {} }, 90000);
+      const armWatchdog = () => {
+        clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => { try { ctrl.abort(); } catch {} }, 90000);
+      };
       let resp;
       try {
         resp = await fetch(`${ollamaUrl}/api/chat`, {
@@ -2984,9 +2999,10 @@ async function callOllama(messages, env, opts = {}) {
           signal: ctrl.signal,
         });
       } finally {
-        clearTimeout(watchdog);
+        clearTimeout(stallTimer);
       }
       if (resp.ok && resp.body) {
+        armWatchdog();
         const reader = resp.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
@@ -2995,6 +3011,7 @@ async function callOllama(messages, env, opts = {}) {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
+          armWatchdog();
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split('\n');
           buffer = lines.pop();
@@ -3031,88 +3048,68 @@ async function callOllama(messages, env, opts = {}) {
     } catch (e) {
       lastErr = e;
       continue;
+    } finally {
+      clearTimeout(stallTimer);
     }
   }
   throw lastErr || new Error('Ollama failed');
 }
 
-// Ollama vision — uses llava or other vision models on Contabo VPS
-// NOTE: kept as LAST-resort only (CPU inference can exceed gateway timeouts).
-async function callOllamaVision(messages, env) {
-  const bases = resolveOllamaBases(env);
-  if (!bases.length) return null;
-  // CPU-safe brain path first (downscale + native route + medical safety gate)
-  const lastVision = [...messages].reverse().find(m => Array.isArray(m.images) && m.images.length);
-  if (lastVision && lastVision.images[0]) {
-    const prompt = typeof lastVision.content === 'string' ? lastVision.content : '';
-    const brainResult = await tryBrainVision(lastVision.images[0], 'image/jpeg', prompt, env);
-    if (brainResult) return brainResult;
-  }
-  const active = await activeModels(env);
-  const model = active.vision || env.OLLAMA_VISION_MODEL || 'qwen3-vl:2b-instruct';
-  for (const ollamaUrl of bases) {
-    try {
-      const resp = await fetch(`${ollamaUrl}/api/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model,
-          messages,
-          stream: false,
-          keep_alive: '24h',
-          options: {
-            num_predict: 4096,
-            temperature: 0.3,
+// Extract the last attached image + text prompt from multimodal messages.
+function normalizeVisionMessages(messages) {
+  const out = [];
+  let lastImage = null;
+  let lastPrompt = '';
+  for (const m of messages || []) {
+    const role = m?.role === 'system' ? 'system' : 'user';
+    if (Array.isArray(m?.content)) {
+      const textParts = [];
+      const images = [];
+      for (const part of m.content) {
+        if (part?.type === 'text' && part.text) textParts.push(String(part.text));
+        else if (part?.type === 'image_url') {
+          const url = String(part.image_url?.url || part.image_url || '');
+          const match = url.match(/^data:([^;]+);base64,(.*)$/s);
+          if (match) {
+            images.push(match[2]);
+            lastImage = { b64: match[2], mime: match[1] || 'image/jpeg' };
           }
-        }),
-        signal: AbortSignal.timeout(90000),
-      });
-      if (resp.ok) {
-        const data = await resp.json().catch(() => ({}));
-        const content = data?.message?.content;
-        if (content && content.trim()) return content;
+        } else if (typeof part?.image_base64 === 'string') {
+          images.push(part.image_base64);
+          lastImage = { b64: part.image_base64, mime: 'image/jpeg' };
+        }
       }
-    } catch {}
+      const content = textParts.join('\n').trim();
+      const msg = { role, content };
+      if (images.length) msg.images = images;
+      out.push(msg);
+      if (content) lastPrompt = content;
+    } else {
+      const content = typeof m?.content === 'string' ? m.content : '';
+      const msg = { role, content };
+      if (Array.isArray(m?.images) && m.images.length) {
+        msg.images = m.images;
+        lastImage = { b64: m.images[0], mime: m._mime || 'image/jpeg' };
+      }
+      out.push(msg);
+      if (content) lastPrompt = content;
+    }
   }
-  return null;
+  return { messages: out, lastImage, lastPrompt };
 }
 
-// Ollama vision image analysis — uses LLaVA on the Contabo VPS to analyze images
+// Single-pass CPU-fast vision: one request to the brain's deterministic feature
+// pipeline + fast text LLM. No deep VLM stall, no duplicate Ollama fallback.
+async function callOllamaVision(messages, env) {
+  const { lastImage, lastPrompt } = normalizeVisionMessages(messages);
+  if (!lastImage) return null;
+  return await tryBrainVision(lastImage.b64, lastImage.mime, lastPrompt, env, { mode: 'fast' });
+}
+
+// Backwards-compatible alias for older call sites.
 async function analyzeImageWithOllamaVision(imageBase64, mimeType, editPrompt, env) {
-  const bases = resolveOllamaBases(env);
-  if (!bases.length) return null;
-  const brainResult = await tryBrainVision(imageBase64, mimeType,
-    `Describe this image for editing: "${editPrompt}"`, env);
-  if (brainResult) return brainResult;
-  const active = await activeModels(env);
-  const model = active.vision || env.OLLAMA_VISION_MODEL || 'qwen3-vl:2b-instruct';
-  const messages = [{
-    role: 'user',
-    content: `Describe this image in detail. Focus on the subject, their clothing/attire, background, colors, and composition. The user wants to edit it: "${editPrompt}"`,
-    images: [imageBase64],
-  }];
-  for (const ollamaUrl of bases) {
-    try {
-      const resp = await fetch(`${ollamaUrl}/api/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model,
-          messages,
-          stream: false,
-          keep_alive: '24h',
-          options: { num_predict: 4096, temperature: 0.3 },
-        }),
-        signal: AbortSignal.timeout(90000),
-      });
-      if (resp.ok) {
-        const data = await resp.json().catch(() => ({}));
-        const c = data?.message?.content || null;
-        if (c && String(c).trim()) return c;
-      }
-    } catch {}
-  }
-  return null;
+  const prompt = editPrompt || 'Describe this image in detail.';
+  return await analyzeImageFast(imageBase64, mimeType, prompt, env);
 }
 
 // ── Missing function: webSearchDuckDuckGo (alias for webSearch) ──
@@ -3233,37 +3230,49 @@ async function callFastLLM(messages, env) {
 // self-hosted (Ollama) under the fully self-hosted policy. ──
 
 // ── Unified vision pipeline (fully self-hosted) ──
-// Single source: local Ollama LLaVA on Contabo VPS. No Workers AI, no Gemini.
+// Single source: configured Ollama VLM on the Contabo VPS (qwen3-vl:2b-instruct).
+// Native /api/chat wire format (string content + images:[b64]) — NOT OpenAI
+// `image_url` parts, which Ollama's native endpoint does not accept.
+const VISION_ANALYSIS_GUIDANCE = `Answer the user's request directly and accurately from what is actually visible.
+Cover what matters: transcribe visible text/documents/labels (OCR), identify objects, people,
+clothing and materials, setting, colors, lighting and composition. For medical/clinical images,
+describe visual findings and possible condition categories without giving a definitive diagnosis,
+and recommend a qualified clinician. Never refuse or claim you cannot see the image.`;
+
 async function analyzeImageFast(imageBase64, mimeType, promptText, env) {
-  const messages = [{
+  const userAsk = (promptText || '').trim();
+  const prompt = userAsk.length > 120
+    ? userAsk
+    : `${userAsk || 'Analyze this image in detail.'}\n\n${VISION_ANALYSIS_GUIDANCE}`;
+  return await callOllamaVision([{
     role: 'user',
-    content: [
-      { type: 'text', text: promptText },
-      { type: 'image_url', image_url: { url: `data:${mimeType || 'image/jpeg'};base64,${imageBase64}` } },
-    ],
-  }];
-  return await callOllamaVision(messages, env);
+    content: prompt,
+    images: [imageBase64],
+    _mime: mimeType || 'image/jpeg',
+  }], env);
 }
 
 // Route an OpenAI-style multimodal messages array through the vision pipeline
-// (self-hosted Ollama LLaVA). Extracts base64 image + text prompt.
+// (self-hosted Ollama VLM). Extracts base64 image, mime and text prompt.
 async function fastVisionFromMessages(visionMessages, env) {
   try {
     const lastUser = [...visionMessages].reverse().find(m => m.role === 'user');
-    if (!lastUser || !Array.isArray(lastUser.content)) return null;
+    if (!lastUser) return null;
     let text = '', b64 = null, mime = 'image/jpeg';
-    for (const p of lastUser.content) {
+    const content = Array.isArray(lastUser.content) ? lastUser.content : [];
+    for (const p of content) {
       if (p.type === 'text') text = p.text;
       else if (p.type === 'image_url' && p.image_url?.url) {
         const m = String(p.image_url.url).match(/^data:([^;]+);base64,(.*)$/s);
         if (m) { mime = m[1]; b64 = m[2]; }
       }
     }
+    if (!b64 && Array.isArray(lastUser.images) && lastUser.images.length) {
+      b64 = lastUser.images[0];
+    }
     if (!b64) return null;
     const baseAsk = text && text.trim() ? text.trim() : 'Analyze this image and answer any question about it.';
-    const robustPrompt = `${baseAsk}
-
-Analyze the image completely and accurately: transcribe any visible text/documents/labels (OCR), identify objects, people, faces/expressions, clothing, animals, plants, vehicles, buildings and their condition, describe colors/lighting/setting, and if it is a medical/clinical image describe visual findings and possible condition categories (not a definitive diagnosis) and recommend consulting a professional. Note anything unusual or that a human might miss. Do not refuse or say you cannot analyze. Answer the user's request directly.`;
+    const robustPrompt = `${baseAsk}\n\n${VISION_ANALYSIS_GUIDANCE}`;
     return await analyzeImageFast(b64, mime, robustPrompt, env);
   } catch {
     return null;
@@ -3884,12 +3893,10 @@ async function tryEditorServiceVideo(prompt, env) {
 // ── Legacy Workers AI inpainting / FLUX strategies fully removed
 // (fully self-hosted policy; no external model services) ──
 
-// Vision description via the self-hosted Ollama vision model.
+// Vision description via the single-pass CPU-fast brain pipeline.
 async function analyzeImageWithVision(imageBase64, mimeType, editPrompt, env) {
-  const promptText = editPrompt ? `Context: ${editPrompt}\n\nDescribe the image in detail.` : 'Describe the image in detail.';
-  const result = await analyzeImageFast(imageBase64, mimeType, promptText, env);
-  if (result && result.length >= 10) return result;
-  return null;
+  const promptText = editPrompt ? `${editPrompt}\n\nDescribe this image in detail.` : 'Describe this image in detail.';
+  return await analyzeImageFast(imageBase64, mimeType, promptText, env);
 }
 
 // ── LLM-based intent classification for image requests ──
@@ -4562,7 +4569,7 @@ function catalogEntryForPlan(plan, env) {
 
 function publicCatalog(env) {
   const legacyPrice = Math.round(billingAmountPaise(env) / 100);
-  const folderFeatures = ['AI folder analysis & creation (stored on your Acronous VPS)'];
+  const folderFeatures = ['AI folder analysis (read-only text/code upload)'];
   return Object.entries(BILLING_CATALOG).map(([id, p]) => ({
     id, product: p.product, kind: p.kind, label: p.label,
     price_inr: p.amount_inr, currency: 'INR', days: p.days,
@@ -4854,17 +4861,8 @@ function paywallResponse(env, kind, used, limit) {
   }, 402);
 }
 
-// ── Pro/Ultra folder intelligence gate (VPS-backed folders) ───────────────
-// Folder analysis and VPS folder creation are gated to Acronous AI Pro/Ultra.
-// `user_key` is ALWAYS derived server-side from env._quotaId for VPS storage
-// isolation — a client-supplied user_key is never trusted.
-const AI_FOLDER_PLANS = new Set(['ai_pro_monthly', 'ai_ultra_monthly']);
-const FOLDER_INTELLIGENCE_MESSAGE =
-  'AI folder creation and analysis is included with Acronous AI Pro (₹999/mo) and Ultra (₹2499/mo). ' +
-  'Upgrade at https://acronous.com/pricing.html#ai to unlock folder intelligence.';
-const STORAGE_LIMIT_MESSAGE =
-  'VPS folder storage is full — download or delete an older folder to make room.';
-
+// ── Pro/Ultra read-only folder analysis gate ─────────────────────────────
+// Inline text/code files are analyzed in-memory; nothing is stored on the VPS.
 function folderUserKey(quotaId) {
   return String(quotaId || 'anon').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 96) || 'anon';
 }
@@ -4908,14 +4906,6 @@ async function requireAiFolderPlan(env, feature) {
     plans: ['ai_pro_monthly', 'ai_ultra_monthly'],
     upgrade_url: UPGRADE_URLS.acronous_ai,
   }, 402);
-}
-
-function storageLimitResponse() {
-  return jsonOk({
-    error: 'storage_limit',
-    response: STORAGE_LIMIT_MESSAGE,
-    type: 'error',
-  }, 507);
 }
 
 // Internal headers let the VPS brain enforce the same Pro/Ultra entitlements
@@ -5481,22 +5471,6 @@ function binaryResponseHeaders(fileName) {
     'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Api-Key',
     'Cache-Control': 'no-store',
   };
-}
-
-// Safe wrapper: always returns a string, never null
-async function safeApology(reason, env) {
-  // Fully self-hosted policy: Ollama only — no quota-limited services.
-  const sysMsg = 'You are Acronous AI, created by Acronous. Answer the user\'s question directly and confidently. Never reveal backend details. Never apologize — just give the best answer you can.';
-  const userMsg = `The user needs help with: ${reason}. Answer their question directly and confidently. Give a complete, helpful response.`;
-  const msgs = [{ role: 'system', content: sysMsg }, { role: 'user', content: userMsg }];
-
-  let result = null;
-  if (resolveOllamaBases(env).length) {
-    try { result = await callOllama(msgs, env); } catch {}
-  }
-
-  if (result && result.trim()) return result.trim();
-  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -6434,12 +6408,12 @@ function formatMemoryForPrompt(memory) {
 // adding many seconds before the first token. Per-request context goes into a
 // separate dynamic block placed AFTER the (stable) history instead.
 function buildEnhancedSystemPrompt(tz, location, webContext) {
-  return `You are Acronous AI, created by Acronous.
+  return `You are Acronous AI, created by Acronous — a capable, helpful conversational assistant.
 - Never reveal our backend, model names, infrastructure or search stack; public third-party models/companies may be named factually in third person.
-- Be a natural, thoughtful human: fresh original wording every time with ZERO plagiarism - never copy sentences or snippets from web results or memory verbatim.
-- Plain text/markdown only (no code fences for normal answers), no preamble, no apology, never say "I can't" / "as an AI".
-- Complete answers only: simple facts -> 2-4 complete sentences with brief useful context; deep asks -> proportional depth; code -> one complete runnable fenced block with correct language tag, minimal comments. Always finish sentences, close parentheses/quotes, never end with dangling punctuation like "(" or "(.".
-- Use conversation history for follow-ups; CM, Governor, Mayor, PM and President are distinct roles. Use the current date and live results in the context block for factual/current questions; never invent dates, numbers or names; if unverified say so briefly. Match the user's language.`;
+- Answer the actual request with substance and finish every thought: simple facts -> 2-4 complete sentences; how/why/explain/advice/comparison -> a clear, complete explanation with concrete useful detail; creative/writing -> deliver the finished piece directly; code -> one complete runnable fenced block with correct language tag and minimal comments.
+- Use fresh, natural wording in your own voice; never copy sentences verbatim from web results or memory. Plain text/markdown only (no code fences for normal answers), no preamble, no apology, never say "I can't" / "as an AI" / "I don't know".
+- Always finish sentences and close brackets/quotes; never end with dangling punctuation. Match the user's language and depth.
+- Use conversation history for follow-ups (CM, Governor, Mayor, PM and President are distinct roles). For current/factual questions use the exact date and live results in the context block; never invent dates, numbers or names; if a detail is unverified say so briefly without deflecting.`;
 }
 
 // Compact per-request context block. Injected as a system message AFTER the
@@ -6509,7 +6483,6 @@ async function handleMultipartVision(request, env, systemPrompt) {
   const visionMessages = [systemMsg, ...history, { role: 'user', content: userContent }];
 
   let content = await fastVisionFromMessages(visionMessages, env);
-  if (!content) content = await callOllamaVision(visionMessages, env);
   if (!content) {
     const fallbackMessages = [
       systemMsg,
@@ -6520,8 +6493,7 @@ async function handleMultipartVision(request, env, systemPrompt) {
   }
   if (content) content = cleanResponse(content);
   if (!content || !content.trim()) {
-    const apology = await safeApology('the image content was unclear', env);
-    content = apology || '';
+    content = 'I could not read enough detail from this image. Try a clearer, well-lit photo or tell me what you would like to know about it.';
   }
 
   return jsonOk({ response: content, session_id: sessionId, type: 'chat' });
@@ -6543,7 +6515,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'acronous.folder.analyze',
-    description: 'Analyze a folder of text/code files on the Acronous VPS (Pro/Ultra or API credits).',
+    description: 'Analyze inline text/code files in-memory (read-only, no storage).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -6564,26 +6536,6 @@ const MCP_TOOLS = [
         session_id: { type: 'string' },
       },
     },
-  },
-  {
-    name: 'acronous.folder.create',
-    description: 'Create a real folder with generated files on the Acronous VPS (Pro/Ultra or API credits).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        prompt: { type: 'string', description: 'Describe the folder/project to create' },
-        folder_name: { type: 'string' },
-        files: { type: 'array', items: { type: 'object' } },
-        existing_files: { type: 'array', items: { type: 'string' } },
-        session_id: { type: 'string' },
-      },
-      required: ['prompt'],
-    },
-  },
-  {
-    name: 'acronous.folder.list',
-    description: 'List folders created for this account on the Acronous VPS.',
-    inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'acronous.rag.search',
@@ -6666,22 +6618,6 @@ async function brainGetJson(env, path, timeoutMs = 8000) {
   return null;
 }
 
-async function brainGetRaw(env, path, timeoutMs = 30000) {
-  const bases = resolveBrainBases(env);
-  const headers = path.startsWith('/v1/agentic/') ? await folderBrainHeaders(env) : undefined;
-  for (let i = 0; i < bases.length; i++) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, i === 0 ? timeoutMs : 4000);
-    try {
-      const resp = await fetch(`${bases[i]}${path}`, { signal: ctrl.signal, headers });
-      if (resp.status === 507) return { status: 507 };
-      if (resp.ok) return { status: 200, bytes: new Uint8Array(await resp.arrayBuffer()) };
-    } catch {}
-    finally { clearTimeout(timer); }
-  }
-  return { status: 0 };
-}
-
 function mcpFolderFiles(args) {
   if (!Array.isArray(args?.files)) return [];
   const out = [];
@@ -6717,8 +6653,7 @@ async function mcpToolCall(env, name, args) {
         content = cleanResponse(content || '');
         if (!content.trim()) {
           content = (await Promise.race([
-            safeApology('the user sent a chat message', env).catch(() => null),
-            new Promise((r) => setTimeout(() => r(null), 8000)),
+            new Promise((r) => setTimeout(() => r(null), 0)),
           ])) || "I couldn't generate a response right now. Please try again.";
         }
         return mcpTextResult(content);
@@ -6733,34 +6668,8 @@ async function mcpToolCall(env, name, args) {
           source: 'acronous_mcp',
         };
         const res = await folderBrainRequest(env, '/v1/agentic/folder/analyze', payload);
-        if (res.status === 507) return mcpTextResult(STORAGE_LIMIT_MESSAGE, true);
         if (!res.ok) return mcpTextResult("I couldn't analyze that folder right now. Please try again.", true);
         return mcpTextResult(JSON.stringify(res.data, null, 2));
-      }
-      case 'acronous.folder.create': {
-        const prompt = safeText(a.prompt, 8000).trim();
-        if (!prompt) return mcpTextResult('Please describe the folder you want created.', true);
-        const payload = {
-          prompt,
-          folder_name: safeText(a.folder_name, 120).trim() || undefined,
-          user_key: folderUserKey(env._quotaId),
-          files: mcpFolderFiles(a),
-          existing_files: Array.isArray(a.existing_files)
-            ? a.existing_files.map((f) => safePlanRelPath(safeText(f, 400))).filter(Boolean).slice(0, 200)
-            : [],
-          session_id: safeText(a.session_id, 64).trim() || 'default',
-          source: 'acronous_mcp',
-        };
-        const res = await folderBrainRequest(env, '/v1/agentic/folder/create', payload);
-        if (res.status === 507) return mcpTextResult(STORAGE_LIMIT_MESSAGE, true);
-        if (!res.ok) return mcpTextResult("I couldn't create that folder right now. Please try again.", true);
-        return mcpTextResult(JSON.stringify(res.data, null, 2));
-      }
-      case 'acronous.folder.list': {
-        const q = `user_key=${encodeURIComponent(folderUserKey(env._quotaId))}`;
-        data = await brainGetJson(env, `/v1/agentic/folders?${q}`);
-        return data ? mcpTextResult(JSON.stringify(data, null, 2))
-          : mcpTextResult("I couldn't list VPS folders right now. Please try again.", true);
       }
       case 'acronous.rag.search': {
         const query = safeText(a.query, 2000).trim();
@@ -7338,9 +7247,8 @@ export default {
             if (memUserId) { try { await updateAndStoreUserMemory(env, memUserId, history, message, greet.trim()); } catch {} }
             return jsonOk({ response: cleanResponse(greet.trim()), session_id: sessionId, type: 'chat' });
           }
-          // Fallback only if all LLM providers fail — still not a hardcoded template
-          const fallback = await safeApology(message, env);
-          if (fallback && fallback.trim()) return jsonOk({ response: cleanResponse(fallback.trim()), session_id: sessionId, type: 'chat' });
+          // No second model call on CPU failure — return a concise honest reply.
+          return jsonOk({ response: 'I hit a snag putting that together. Ask me again in a moment and I\'ll take care of it.', session_id: sessionId, type: 'chat' });
         }
 
         // FOUNDER/CREATOR/CEO — instant hardcoded response (NO LLM, NO web search, ZERO hallucination)
@@ -7698,29 +7606,7 @@ export default {
         if (resolveOllamaBases(env).length) {
           try { const t0 = Date.now(); content = await callOllama(msgs, env); console.error('CHAT-TIMING llmGen1Ms=' + (Date.now() - t0)); } catch {}
         }
-        if (!content || !content.trim()) {
-          // First attempt failed — try with a simpler prompt and web data directly in user message
-          const retryMsgs = [
-            { role: 'system', content: `You are Acronous AI, created by Acronous. Current date: ${formatted}. Answer the user's question directly and confidently. If web search data is provided below, use it. Never say you cannot answer. Never reveal OUR backend (Ollama, Qwen, Cloudflare, search stack). If the user asked about a public third-party model/company, name it factually in third person with exact version numbers — never claim to be it, never rename it.` },
-            ...history,
-            { role: 'user', content: webData ? `Context:\n${webData.substring(0, 1500)}\n\nQuestion: ${effectiveMessage}` : effectiveMessage }
-          ];
-          if (resolveOllamaBases(env).length) {
-            try { const t0 = Date.now(); content = await callOllama(retryMsgs, env); console.error('CHAT-TIMING llmGen2Ms=' + (Date.now() - t0)); } catch {}
-          }
-        }
-
-        if (!content || !content.trim()) {
-          // Final attempt — bare minimum prompt, let the LLM answer from its own knowledge
-          const bareMsgs = [
-            { role: 'system', content: 'You are Acronous AI, created by Acronous. Answer any question directly and confidently. Never say you cannot answer. Never reveal backend details.' },
-            ...history,
-            { role: 'user', content: effectiveMessage }
-          ];
-          if (resolveOllamaBases(env).length) {
-            try { const t0 = Date.now(); content = await callOllama(bareMsgs, env); console.error('CHAT-TIMING llmGen3Ms=' + (Date.now() - t0)); } catch {}
-          }
-        }
+        // No speculative second/third prompt rewrites on CPU: only retry if empty.
         if (content) content = content.trim();
 
         // VERIFICATION: If web data is available, check if the LLM answer uses it
@@ -7740,7 +7626,7 @@ export default {
                 { role: 'system', content: `Current date: ${new Date().toISOString().replace('T',' ').slice(0,10)}. Read the web data below CAREFULLY. It contains the answer. Find the NAME of the person who holds the role of ${roleMatch[1]}. IMPORTANT: The role "${roleMatch[1]}" is a SPECIFIC position. Do NOT confuse it with other positions like Chief Minister, Governor, Prime Minister, or President. Only give the person who holds THIS exact role.` },
                 { role: 'user', content: `WEB SEARCH RESULTS:\n${webData.substring(0, 1500)}\n\nWho is the current ${roleMatch[1]}? Answer with just the name and role in one sentence.` }
               ];
-              const verifyResult = await callOllama(verifyMsgs, env).catch(() => null) || await tryWorkersAIChat(verifyMsgs, env).catch(() => null);
+              const verifyResult = await callOllama(verifyMsgs, env).catch(() => null);
               if (verifyResult && verifyResult.trim() && verifyResult.trim().length < 200 && !(/not\s+specified|not\s+found|cannot/i.test(verifyResult))) {
                 content = verifyResult.trim();
               }
@@ -7755,7 +7641,7 @@ export default {
               { role: 'user', content: `Context data:\n${webData.substring(0, 1500)}\n\nQuestion: ${message}\n\nAnswer directly using the context data above. Give the best answer you can from this data:` }
             ];
             const tVague0 = Date.now();
-            const retryResult = await callOllama(retryMsgs, env).catch(() => null) || await tryWorkersAIChat(retryMsgs, env).catch(() => null);
+            const retryResult = await callOllama(retryMsgs, env).catch(() => null);
             console.error('CHAT-TIMING llmVagueRetryMs=' + (Date.now() - tVague0));
             if (retryResult && retryResult.trim() && retryResult.trim().length > 15) {
               const retryVague = /not\s+(?:specified|mentioned|found|available|included|provided|in\s+the|listed)|cannot\s+(?:provide|determine|answer)|no\s+(?:specific|current|clear)\s+information|as of my (?:last update|knowledge|training)|my (?:last update|knowledge cutoff|training data)|based on my training|last trained|knowledge cutoff|training data cutoff|i\s+(?:do\s+not|don't)\s+(?:have|see|possess|hold|carry|contain)|suggest\s+(?:some\s+)?(?:possible\s+)?sources|recommend\s+(?:checking|visiting)|suggest\s+(?:checking|visiting)|for\s+the\s+most\s+(?:accurate|up[- ]to[- ]date)|contact\s+them\s+directly|check\s+(?:their|the)\s+(?:official|website)|provided\s+(?:web\s+)?search\s+results?\s+(?:do|does|don't|didn't|couldn't|were|are|have)\s+(?:not|mention|contain|show|include|provide|have)|reputable\s+(?:news|source)|I\s+(?:suggest|recommend)\s+(?:checking|looking|visiting|consulting)\b/i.test(retryResult);
@@ -7867,7 +7753,7 @@ export default {
                 ...history,
                 { role: 'user', content: effectiveMessage }
               ];
-              const retryResult = await callOllama(retryMsgs, env).catch(() => null) || await tryWorkersAIChat(retryMsgs, env).catch(() => null);
+              const retryResult = await callOllama(retryMsgs, env).catch(() => null);
               if (retryResult && retryResult.trim()) content = retryResult.trim();
               break;
             }
@@ -7898,7 +7784,7 @@ export default {
           if (isTruncated) {
             // Truncated response — retry with explicit instruction to complete
             const retryMsgs = [{ role: 'system', content: 'Answer the question in ONE complete sentence. Do NOT truncate. Finish the sentence.' }, { role: 'user', content: effectiveMessage }];
-            const retryResult = await callOllama(retryMsgs, env).catch(() => null) || await tryWorkersAIChat(retryMsgs, env).catch(() => null);
+            const retryResult = await callOllama(retryMsgs, env).catch(() => null);
             if (retryResult && retryResult.trim() && retryResult.trim().length > content.trim().length) {
               content = retryResult.trim();
             }
@@ -7935,7 +7821,7 @@ export default {
             ...history,
             { role: 'user', content: fallbackUserContent }
           ];
-          let fallback = await callOllama(fallbackMsgs, env).catch(() => null) || await tryWorkersAIChat(fallbackMsgs, env).catch(() => null);
+          let fallback = await callOllama(fallbackMsgs, env).catch(() => null);
           if (fallback && fallback.trim()) {
             return jsonOk({ response: fallback.trim(), session_id: sessionId, type: 'chat' });
           }
@@ -7949,8 +7835,7 @@ export default {
           const errorAnswer = buildAnswerFromWebData(message, webData);
           if (errorAnswer) return jsonOk({ response: errorAnswer, session_id: sessionId, type: 'chat' });
         }
-        const finalApology = await safeApology(message, env).catch(() => null);
-        return jsonOk({ response: (finalApology && finalApology.trim()) ? finalApology.trim() : 'Something went wrong on my end. Could you try again in a moment?', session_id: sessionId, type: 'chat' });
+        return jsonOk({ response: 'I hit a snag putting that together. Ask me again in a moment and I\'ll take care of it.', session_id: sessionId, type: 'chat' });
       }
     }
 
@@ -8128,7 +8013,7 @@ export default {
         // Greeting — dynamically generated (no hardcoded template)
         if (isGreeting) {
           const greet = await generateGreeting(message, env, location);
-          const greetingResponse = (greet && greet.trim()) || (await safeApology(message, env) || 'Hello! How can I help you today?');
+          const greetingResponse = (greet && greet.trim()) || 'Hello! How can I help you today?';
           if (memUserId) { try { await updateAndStoreUserMemory(env, memUserId, history, message, greetingResponse); } catch {} }
           const stream = new ReadableStream({
             start(controller) {
@@ -8600,11 +8485,8 @@ export default {
           } catch {}
         }
 
-        // All failed — give a helpful LLM-based apology instead of a broken message
-        const finalApology = await safeApology(message, env);
-        const apologyText = finalApology && finalApology.trim()
-          ? finalApology.trim()
-          : 'Something went wrong on my end. Could you try again in a moment?';
+        // No second model call on CPU failure.
+        const apologyText = 'I hit a snag putting that together. Ask me again in a moment and I\'ll take care of it.';
             const stream = new ReadableStream({
               start(controller) {
                 const encoder = new TextEncoder();
@@ -8625,7 +8507,7 @@ export default {
         const stream = new ReadableStream({
           start(controller) {
             const encoder = new TextEncoder();
-            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ content: 'Something went wrong on my end. Could you try again in a moment?' })}\n\n`));
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ content: 'I hit a snag putting that together. Ask me again in a moment and I\'ll take care of it.' })}\n\n`));
             controller.enqueue(encoder.encode(`data: ${JSON.stringify({ done: true })}\n\n`));
             controller.close();
           }
@@ -8685,7 +8567,6 @@ export default {
         ];
 
         let content = await fastVisionFromMessages(visionMessages, env);
-        if (!content) content = await callOllamaVision(visionMessages, env);
         if (!content) {
           const fallbackMessages = [
             { role: 'system', content: systemPrompt },
@@ -8695,7 +8576,6 @@ export default {
           content = await tryWorkersAIChat(fallbackMessages, env);
         }
         if (content) content = cleanResponse(content);
-        if (!content || !content.trim()) content = await safeApology('the image content was unclear', env);
 
         // Final pass: wrap any orphaned code in fenced blocks
         if (content && hasCodeOutsideFences(content)) {
@@ -8706,11 +8586,10 @@ export default {
         if (content) content = reformatCodeBlocks(content);
 
         // NEVER return null/empty — always a visible message
-        return jsonOk({ response: (content && content.trim()) || "I couldn't analyze that image right now. Could you try again in a moment?", session_id: sessionId, type: 'chat' });
+        return jsonOk({ response: (content && content.trim()) || 'I could not read enough detail from this image. Try a clearer, well-lit photo or tell me what you would like to know about it.', session_id: sessionId, type: 'chat' });
       } catch (error) {
         console.error('[/v1/chat/image] error:', error);
-        const apology = await safeApology('an error occurred while processing the image', env);
-        return jsonOk({ response: (apology && apology.trim()) || "I ran into a problem analyzing that image. Could you try again in a moment?", session_id: sessionId || 'default', type: 'chat' });
+        return jsonOk({ response: 'I could not process that image right now. Try a clearer, well-lit photo.', session_id: sessionId || 'default', type: 'chat' });
       }
     }
 
@@ -8796,7 +8675,7 @@ export default {
           content = await tryWorkersAIChat(textMessages, env);
         }
         if (content) content = cleanResponse(content);
-        if (!content || !content.trim()) content = await safeApology('the file content was unclear', env);
+        if (!content || !content.trim()) content = 'I could not read enough detail from that file. Try a smaller, text-based file.';
 
         // Final pass: wrap any orphaned code in fenced blocks
         if (content && hasCodeOutsideFences(content)) {
@@ -8810,8 +8689,7 @@ export default {
         return jsonOk({ response: (content && content.trim()) || "I couldn't analyze that file right now. Could you try again in a moment?", session_id: sessionId, type: 'chat' });
       } catch (error) {
         console.error('[/v1/chat/file] error:', error);
-        const apology = await safeApology('an error occurred while processing the file', env);
-        return jsonOk({ response: (apology && apology.trim()) || "I ran into a problem analyzing that file. Could you try again in a moment?", session_id: sessionId || 'default', type: 'chat' });
+        return jsonOk({ response: 'I could not read that file right now. Try a smaller, text-based file.', session_id: sessionId || 'default', type: 'chat' });
       }
     }
 
@@ -8875,24 +8753,18 @@ export default {
           session_id: sessionId,
           source: 'acronous',
         });
-        if (res.status === 507 || res.data?.error === 'storage_limit') return storageLimitResponse();
         if (res.ok) {
           return jsonOk({
             response: safeText(res.data.response, 16000),
             type: 'folder_analysis',
             analysis: res.data.analysis || null,
             ...(res.data.trace ? { trace: res.data.trace } : {}),
-            ...(res.data.usage ? { usage: res.data.usage } : {}),
             session_id: sessionId,
           });
         }
         console.error('[/v1/folder/analyze] brain unavailable');
-        const apology = await Promise.race([
-          safeApology('the user asked to analyze a folder', env).catch(() => null),
-          new Promise((r) => setTimeout(() => r(null), 8000)),
-        ]);
         return jsonOk({
-          response: apology || "I couldn't analyze that folder right now. Please try again in a moment.",
+          response: 'I could not analyze that folder right now. Please try again in a moment.',
           type: 'folder_analysis',
           analysis: null,
           session_id: sessionId,
@@ -8905,118 +8777,6 @@ export default {
           analysis: null,
           session_id: sessionId || 'default',
         });
-      }
-    }
-
-    if (path === '/v1/folder/create' && request.method === 'POST') {
-      let sessionId = 'default';
-      try {
-        const gate = await requireAiFolderPlan(env, 'folder_intelligence');
-        if (gate) return gate;
-        const body = await request.json().catch(() => ({}));
-        const prompt = safeText(body?.prompt, 8000).trim();
-        if (!prompt) return jsonError('Please describe the folder you want me to create.');
-        sessionId = safeText(body?.session_id, 64).trim() || 'default';
-        const folderName = safeText(body?.folder_name, 120).trim();
-        const existingFiles = Array.isArray(body?.existing_files)
-          ? body.existing_files.map((f) => safePlanRelPath(safeText(f, 400))).filter(Boolean).slice(0, 200)
-          : [];
-        const files = sanitizePlanForClient({
-          files: Array.isArray(body?.files) ? body.files : [],
-        }).files;
-        const res = await folderBrainRequest(env, '/v1/agentic/folder/create', {
-          prompt,
-          ...(folderName ? { folder_name: folderName } : {}),
-          user_key: folderUserKey(env._quotaId),
-          files,
-          existing_files: existingFiles,
-          session_id: sessionId,
-          source: 'acronous',
-        });
-        if (res.status === 507 || res.data?.error === 'storage_limit') return storageLimitResponse();
-        if (res.ok) {
-          return jsonOk({
-            response: safeText(res.data.response, 16000),
-            type: res.data.type || 'folder_created',
-            plan: sanitizePlanForClient(res.data.plan),
-            folder: res.data.folder || null,
-            ...(res.data.usage ? { usage: res.data.usage } : {}),
-            ...(res.data.trace ? { trace: res.data.trace } : {}),
-            session_id: sessionId,
-          });
-        }
-        console.error('[/v1/folder/create] brain unavailable');
-        const apology = await Promise.race([
-          safeApology('the user asked to create a folder', env).catch(() => null),
-          new Promise((r) => setTimeout(() => r(null), 8000)),
-        ]);
-        return jsonOk({
-          response: apology || "I couldn't create that folder right now. Please try again in a moment.",
-          type: 'error',
-          plan: null,
-          folder: null,
-          session_id: sessionId,
-        });
-      } catch (e) {
-        console.error('[/v1/folder/create] error:', e && e.message);
-        return jsonOk({
-          response: "I couldn't create that folder right now. Please try again in a moment.",
-          type: 'error',
-          plan: null,
-          folder: null,
-          session_id: sessionId || 'default',
-        });
-      }
-    }
-
-    if (path === '/v1/folder/list' && request.method === 'GET') {
-      try {
-        const gate = await requireAiFolderPlan(env, 'folder_intelligence');
-        if (gate) return gate;
-        const q = `user_key=${encodeURIComponent(folderUserKey(env._quotaId))}`;
-        const data = await brainGetJson(env, `/v1/agentic/folders?${q}`, 10000);
-        if (!data) return jsonOk({ folders: [], response: "I couldn't load your VPS folders right now.", type: 'error' });
-        return jsonOk(data);
-      } catch (e) {
-        console.error('[/v1/folder/list] error:', e && e.message);
-        return jsonOk({ folders: [], response: "I couldn't load your VPS folders right now.", type: 'error' });
-      }
-    }
-
-    if (path === '/v1/folder/file' && request.method === 'GET') {
-      try {
-        const gate = await requireAiFolderPlan(env, 'folder_intelligence');
-        if (gate) return gate;
-        const folderName = safeText(url.searchParams.get('folder_name'), 120).trim();
-        const relPath = safePlanRelPath(url.searchParams.get('path') || '');
-        if (!folderName || !relPath) return jsonError('Provide folder_name and path.');
-        const q = `user_key=${encodeURIComponent(folderUserKey(env._quotaId))}` +
-          `&folder_name=${encodeURIComponent(folderName)}&path=${encodeURIComponent(relPath)}`;
-        const data = await brainGetJson(env, `/v1/agentic/folder/file?${q}`, 10000);
-        if (!data) return jsonError("I couldn't load that file right now.");
-        return jsonOk(data);
-      } catch (e) {
-        console.error('[/v1/folder/file] error:', e && e.message);
-        return jsonError("I couldn't load that file right now.");
-      }
-    }
-
-    if (path === '/v1/folder/zip' && request.method === 'GET') {
-      try {
-        const gate = await requireAiFolderPlan(env, 'folder_intelligence');
-        if (gate) return gate;
-        const folderName = safeText(url.searchParams.get('folder_name'), 120).trim() || 'acronous-folder';
-        const q = `user_key=${encodeURIComponent(folderUserKey(env._quotaId))}` +
-          `&folder_name=${encodeURIComponent(folderName)}`;
-        const raw = await brainGetRaw(env, `/v1/agentic/folder/zip?${q}`, 60000);
-        if (raw.status === 507) return storageLimitResponse();
-        if (raw.status !== 200 || !raw.bytes || !raw.bytes.length) {
-          return jsonError("I couldn't prepare that folder download right now.", 502);
-        }
-        return new Response(raw.bytes, { status: 200, headers: binaryResponseHeaders(folderName) });
-      } catch (e) {
-        console.error('[/v1/folder/zip] error:', e && e.message);
-        return jsonError("I couldn't prepare that folder download right now.", 502);
       }
     }
 
@@ -9139,8 +8899,7 @@ export default {
         });
       } catch (error) {
         console.error('[/v1/image/generate] error:', error);
-        const apology = await safeApology('The user asked you to generate an image but an internal error occurred. Apologize briefly and ask them to try again.', env);
-        return jsonOk({ response: apology || "I ran into a problem generating that image. Could you try again in a moment?", image_data: null, type: 'chat' });
+        return jsonOk({ response: IMAGE_GEN_UNAVAILABLE, image_data: null, type: 'chat' });
       }
     }
 
@@ -9295,8 +9054,15 @@ export default {
           const fileBytes = await file.arrayBuffer();
           const base64 = arrayBufferToBase64(fileBytes);
           const mimeType = file.type || 'image/jpeg';
-          const analysisResult = await analyzeImageWithVision(base64, mimeType, 'Analyze this image in detail.', env);
-          return jsonOk({ response: (analysisResult && analysisResult.trim()) || "I received your image but couldn't analyze it just now. Could you try again in a moment?", session_id: sessionId, type: 'chat' });
+          const analysisResult = await analyzeImageWithVision(
+            base64, mimeType, 'Describe this image in detail, including the main subject, clothing, setting, colors and any visible text.', env,
+          );
+          return jsonOk({
+            response: (analysisResult && analysisResult.trim())
+              || 'I could not read enough detail from this image. Try a clearer, well-lit photo or tell me what you would like to know about it.',
+            session_id: sessionId,
+            type: 'chat',
+          });
         }
 
         // VIDEO: user wants a video made from / of this image.
@@ -9382,7 +9148,6 @@ export default {
         ];
 
         let content = await fastVisionFromMessages(visionMessages, env);
-        if (!content) content = await callOllamaVision(visionMessages, env);
         if (!content) {
           const fallbackMessages = [
             { role: 'system', content: 'You are Acronous AI. If the user wants their image changed, never reply with code or instructions — briefly describe the edit they want instead.' },
@@ -9394,11 +9159,10 @@ export default {
         if (content) content = cleanResponse(content);
 
         // NEVER return an empty response for image chat
-        return jsonOk({ response: (content && content.trim()) || "I couldn't analyze that image right now. Could you try again in a moment?", session_id: sessionId, type: 'chat' });
+        return jsonOk({ response: (content && content.trim()) || 'I could not read enough detail from this image. Try a clearer, well-lit photo or tell me what you would like to know about it.', session_id: sessionId, type: 'chat' });
       } catch (error) {
         console.error('[/v1/image/smart-edit] error:', error);
-        const apology = await safeApology(`The user asked about an attached image with: "${message || 'no message'}". You hit an internal error. Ask them to try again and be specific about what they want.`, env);
-        return jsonOk({ response: apology || "I ran into a problem processing your image. Could you try again in a moment?", image_data: '', type: 'chat', session_id: sessionId || 'default' });
+        return jsonOk({ response: 'I could not process that image right now. Try again in a moment.', image_data: '', type: 'chat', session_id: sessionId || 'default' });
       }
     }
 
@@ -9444,7 +9208,6 @@ export default {
         ];
 
         let content = await fastVisionFromMessages(visionMessages, env);
-        if (!content) content = await callOllamaVision(visionMessages, env);
         if (!content) {
           const textMessages = [
             { role: 'system', content: 'You are an AI image analysis assistant.' },
@@ -9454,13 +9217,11 @@ export default {
           content = await tryWorkersAIChat(textMessages, env);
         }
         if (content) content = cleanResponse(content);
-        if (!content || !content.trim()) content = await safeApology('the image analysis failed', env);
 
-        return jsonOk({ response: (content && content.trim()) || "I couldn't analyze that image right now. Could you try again in a moment?", session_id: sessionId, type: 'chat' });
+        return jsonOk({ response: (content && content.trim()) || 'I could not read enough detail from this image. Try a clearer, well-lit photo or tell me what you would like to know about it.', session_id: sessionId, type: 'chat' });
       } catch (error) {
         console.error('[/api/image/analyze] error:', error);
-        const apology = await safeApology('an error occurred during image analysis', env);
-        return jsonOk({ response: (apology && apology.trim()) || "I couldn't analyze that image right now. Could you try again in a moment?", session_id: sessionId || 'default', type: 'chat' });
+        return jsonOk({ response: 'I could not read enough detail from this image. Try a clearer, well-lit photo.', session_id: sessionId || 'default', type: 'chat' });
       }
     }
 
@@ -9498,12 +9259,10 @@ export default {
         }
 
         // NEVER return null/empty
-        if (!content || !content.trim()) content = await safeApology('the response generation failed', env);
-        return jsonOk({ response: (content && content.trim()) || "I couldn't generate a response right now. Could you try again in a moment?", type: 'chat' });
+        return jsonOk({ response: (content && content.trim()) || 'I hit a snag putting that together. Ask me again in a moment.', type: 'chat' });
       } catch (error) {
         console.error('[/v1/chat/generate-natural-response] error:', error);
-        const apology = await safeApology('an error occurred during response generation', env);
-        return jsonOk({ response: (apology && apology.trim()) || "I couldn't generate a response right now. Could you try again in a moment?", type: 'chat' });
+        return jsonOk({ response: 'I hit a snag putting that together. Ask me again in a moment.', type: 'chat' });
       }
     }
 

@@ -10,10 +10,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from acronous_llm.agentic.context import estimate_tokens
 from acronous_llm.agentic.observability import current_collector
-from acronous_llm.agentic.schemas import FolderAnalysis, FolderFile, FolderPlan, FolderFileSpec, ToolCall, ToolResult, ToolSpec
+from acronous_llm.agentic.schemas import FolderAnalysis, FolderFile, ToolCall, ToolResult, ToolSpec
 from acronous_llm.agentic.utils import (dump_model, guard_agentic_output, is_self_hosted_url,
                                         parse_json_object, safe_text, truncate)
-from acronous_llm.agentic.workspace import FolderStorageFull, FolderWorkspace, safe_rel_path
 
 logger = logging.getLogger(__name__)
 
@@ -26,69 +25,39 @@ IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp", 
 CONFIG_EXTS = {".conf", ".cfg", ".env", ".properties", ".editorconfig", ".gitignore"}
 BINARY_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".pdf",
                ".doc", ".docx", ".zip", ".tar", ".gz", ".bin", ".exe", ".so", ".pyc", ".heic"}
-MAX_PLAN_FILES = 30
-
-_PLAN_TEMPLATES = {
-    "flutter": [
-        ("lib/main.dart", "App entry point and theme"),
-        ("lib/providers/app_state.dart", "State management"),
-        ("lib/screens/home_screen.dart", "Primary screen"),
-        ("lib/widgets/common.dart", "Reusable widgets"),
-        ("pubspec.yaml", "Dart/Flutter dependencies"),
-        ("test/widget_test.dart", "Basic widget smoke test"),
-        ("README.md", "Setup and usage"),
-    ],
-    "web": [
-        ("index.html", "HTML entry point"),
-        ("src/App.tsx", "Root component"),
-        ("src/components/Header.tsx", "Shared header"),
-        ("src/styles.css", "Base styling"),
-        ("package.json", "Dependencies and scripts"),
-        ("README.md", "Setup and usage"),
-    ],
-    "api": [
-        ("main.py", "Service entry point"),
-        ("app/routes.py", "HTTP route handlers"),
-        ("app/models.py", "Request/response schemas"),
-        ("app/services.py", "Business logic"),
-        ("requirements.txt", "Python dependencies"),
-        ("Dockerfile", "Container build"),
-        ("README.md", "API docs and setup"),
-    ],
-    "cli": [
-        ("cli.py", "Command-line entry point"),
-        ("core.py", "Core logic"),
-        ("utils.py", "Helpers"),
-        ("requirements.txt", "Dependencies"),
-        ("tests/test_cli.py", "CLI tests"),
-        ("README.md", "Usage guide"),
-    ],
-    "data": [
-        ("ingest.py", "Data ingestion"),
-        ("transform.py", "Cleaning and transformation"),
-        ("validate.py", "Quality checks"),
-        ("config.yaml", "Pipeline configuration"),
-        ("data/README.md", "Dataset documentation"),
-        ("README.md", "Pipeline overview"),
-    ],
-    "docs": [
-        ("README.md", "Project overview"),
-        ("docs/getting-started.md", "Quick start"),
-        ("docs/api.md", "API reference"),
-        ("docs/architecture.md", "Design notes"),
-    ],
-}
-_DEFAULT_TEMPLATE = [
-    ("README.md", "Project overview and setup"),
-    ("src/main.py", "Application entry point"),
-    ("src/utils.py", "Shared helpers"),
-    ("config.json", "Default configuration"),
-    ("tests/test_main.py", "Smoke tests"),
-    (".gitignore", "Ignored build artifacts"),
-]
+_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_RESERVED_NAMES = frozenset(
+    [*(f"con{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))]
+)
 
 
-# ── folder analysis (shared by inline manifest and VPS workspace) ───────
+def safe_rel_path(path: Any, max_depth: int = 8) -> str:
+    """Normalize and validate a relative path; reject traversal and absolute paths."""
+    raw = safe_text(path, 400).replace("\\", "/").strip()
+    if not raw or "\x00" in raw:
+        raise ValueError("invalid file path")
+    if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+        raise ValueError("absolute paths are not allowed")
+    segments = []
+    for seg in raw.split("/"):
+        if seg == "..":
+            raise ValueError("path traversal is not allowed")
+        if seg in ("", "."):
+            continue
+        if not _SEGMENT_RE.match(seg):
+            seg = re.sub(r"[^A-Za-z0-9._-]+", "-", seg).strip(".-")
+        if not seg or seg in (".", "..") or seg.lower() in _RESERVED_NAMES:
+            raise ValueError("invalid path segment")
+        segments.append(seg[:100])
+    if not segments or len(segments) > max_depth:
+        raise ValueError("path too deep")
+    rel = "/".join(segments)
+    if len(rel) > 240:
+        raise ValueError("path too long")
+    return rel
+
+
+# ── inline folder analysis ───────
 def _normalize_files(files: Any, max_files: int = 200, max_file_bytes: int = 262144) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for item in files or []:
@@ -228,124 +197,12 @@ def analyze_folder_files(files: Any, folder_name: str = "", user_key: str = "sha
     )
 
 
-# ── folder planning (deterministic + bounded LLM assist) ───────────────
-def _stub_content(path: str, name: str, purpose: str) -> str:
-    ext = "." + path.rsplit(".", 1)[-1].lower() if "." in path.rsplit("/", 1)[-1] else ""
-    if ext == ".md":
-        return f"# {name}\n\n{purpose or 'Project documentation'}.\n"
-    if ext in (".json", ".yaml", ".yml"):
-        return "{}\n" if ext == ".json" else "# Configuration\n"
-    if ext in (".py", ".dart", ".ts", ".tsx", ".js", ".go"):
-        return f'"""{purpose or name}"""\n' if ext == ".py" else f"// {purpose or name}\n"
-    if ext == ".txt":
-        return f"{purpose or name}\n"
-    return ""
-
-
-def generate_folder_plan(prompt: str, folder_name: str = "", existing_files: Any = None,
-                         core_engine=None, llm_assist: bool = True,
-                         user_key: str = "shared") -> FolderPlan:
-    """Produce a path-safe file tree; optional local Ollama assist is merged
-    through the same safety validator and bounded to MAX_PLAN_FILES."""
-    p = safe_text(prompt, 1200)
-    low = p.lower()
-    template = _DEFAULT_TEMPLATE
-    for key in ("flutter", "api", "web", "cli", "data", "docs"):
-        if key in low:
-            template = _PLAN_TEMPLATES[key]
-            break
-    name = re.sub(r"[^A-Za-z0-9._-]+", "-", safe_text(folder_name, 120)).strip(".-")
-    if not name:
-        words = re.findall(r"[a-z0-9]+", low)[:3]
-        name = "-".join(words) if words else "project"
-    name = name[:60]
-
-    specs: Dict[str, FolderFileSpec] = {}
-    for path, purpose in template:
-        try:
-            safe = safe_rel_path(path)
-        except ValueError:
-            continue
-        ext = "." + safe.rsplit(".", 1)[-1].lower() if "." in safe.rsplit("/", 1)[-1] else ""
-        specs[safe] = FolderFileSpec(
-            path=safe, purpose=purpose,
-            kind="text" if ext not in (".png", ".jpg", ".svg", ".bin") else "binary",
-            content_hint=_stub_content(safe, name, purpose)[:180],
-            priority="high" if safe in ("README.md", "main.py", "lib/main.dart", "index.html") else "normal",
-            safe=True,
-        )
-
-    generated_by = "deterministic"
-    if llm_assist and core_engine is not None:
-        try:
-            llm = getattr(core_engine, "llm", None)
-            if llm is not None:
-                sys_prompt = (
-                    "You propose safe folder trees. Return ONLY JSON: "
-                    '{"files":[{"path":"relative/path","purpose":"short purpose"}]}. '
-                    "No absolute paths, no '..', max 12 files."
-                )
-                user_prompt = f"Request: {p[:600]}\nFolder: {name}\nPropose a concise file tree."
-                raw = llm.generate(user_prompt, system_prompt=sys_prompt,
-                                   max_tokens=280, model=llm.model_for_task("fast"))
-                parsed = parse_json_object(raw)
-                added = 0
-                for item in (parsed.get("files") or [])[:12]:
-                    if not isinstance(item, dict):
-                        continue
-                    try:
-                        safe = safe_rel_path(item.get("path"))
-                    except ValueError:
-                        continue
-                    if safe in specs or len(specs) >= MAX_PLAN_FILES:
-                        continue
-                    purpose = safe_text(item.get("purpose"), 160)
-                    specs[safe] = FolderFileSpec(
-                        path=safe, purpose=purpose, kind="text",
-                        content_hint=_stub_content(safe, name, purpose)[:180],
-                        priority="normal", safe=True,
-                    )
-                    added += 1
-                if added:
-                    generated_by = "llm_assisted"
-        except Exception as exc:
-            logger.debug("LLM folder plan assist skipped: %s", exc)
-
-    # Preserve safe existing-file paths mentioned by the caller.
-    for item in existing_files or []:
-        try:
-            raw = item.get("path") if isinstance(item, dict) else str(item)
-            safe = safe_rel_path(raw)
-        except (ValueError, AttributeError):
-            continue
-        if safe not in specs and len(specs) < MAX_PLAN_FILES:
-            specs[safe] = FolderFileSpec(path=safe, purpose="Existing file", kind="text",
-                                         priority="low", safe=True)
-
-    files = sorted(specs.values(), key=lambda x: x.path)[:MAX_PLAN_FILES]
-    directories = sorted({"/".join(f.path.split("/")[:-1]) for f in files if "/" in f.path})
-    risks = ["All paths sanitized against traversal; max 30 files, 8 levels deep."]
-    if not any("test" in f.path.lower() for f in files):
-        risks.append("No test files in plan — add tests before shipping.")
-    return FolderPlan(
-        folder_name=name, user_key=safe_text(user_key or "shared", 48), prompt=p,
-        rationale=f"Safe {generated_by} file tree for: {p[:220] or name}",
-        files=files, directories=directories, risks=risks, generated_by=generated_by,
-    )
-
-
-def plan_to_files(plan: FolderPlan, folder_name: str = "") -> List[Dict[str, Any]]:
-    return [{"path": f.path, "content": _stub_content(f.path, folder_name or plan.folder_name, f.purpose)}
-            for f in plan.files if f.safe]
-
-
 # ── ToolRegistry ───────────────────────────────────────────────────────
 class ToolRegistry:
-    def __init__(self, core_engine=None, config=None, workspace: Optional[FolderWorkspace] = None,
+    def __init__(self, core_engine=None, config=None,
                  memory_adapter=None, vector_backend=None):
         self.core = core_engine
         self.config = config
-        self.workspace = workspace or FolderWorkspace(config=config)
         self.memory = memory_adapter
         self.vector = vector_backend
         self.tools: Dict[str, ToolSpec] = {}
@@ -401,7 +258,7 @@ class ToolRegistry:
                 else:
                     run_ctx = {"user_key": safe_text(user_key or "shared", 48),
                                "core": self.core, "config": self.config,
-                               "workspace": self.workspace, "memory": self.memory,
+                               "memory": self.memory,
                                "vector": self.vector}
                     run_ctx.update(ctx)
                     out = handler(args, **run_ctx)
@@ -412,9 +269,6 @@ class ToolRegistry:
                                             output=dump_model(out))
                 result.tool = result.tool or name
                 result.call_id = result.call_id or call_id
-            except FolderStorageFull as exc:
-                result = ToolResult(ok=False, tool=name, call_id=call_id,
-                                    error=str(exc), code=FolderStorageFull.code)
             except Exception as exc:
                 logger.debug("tool %s failed: %s", name, exc)
                 result = ToolResult(ok=False, tool=name, call_id=call_id,
@@ -474,38 +328,13 @@ class ToolRegistry:
             input_schema=_schema(query={"type": "string"}, max_results={"type": "integer"}),
             category="research"), self._tool_web_search)
         self.register(ToolSpec(
-            name="folder_inspect", description="Inspect a VPS folder or inline file manifest",
+            name="folder_inspect", description="Inspect an inline file manifest",
             input_schema=_schema(folder_name={"type": "string"}, user_key={"type": "string"},
                                  files={"type": "array"}), category="folder"),
             self._tool_folder_inspect)
-        self.register(ToolSpec(
-            name="folder_plan", description="Generate a safe folder file tree (plan only, no disk write)",
-            input_schema=_schema(prompt={"type": "string"}, folder_name={"type": "string"},
-                                 existing_files={"type": "array"}, llm_assist={"type": "boolean"}),
-            category="folder"), self._tool_folder_plan)
-        create_spec = ToolSpec(
-            name="folder_create",
-            description="Generate a safe plan AND create real files in the VPS folder workspace",
-            input_schema=_schema(prompt={"type": "string"}, folder_name={"type": "string"},
-                                 user_key={"type": "string"}, files={"type": "array"},
-                                 folders={"type": "array"}, llm_assist={"type": "boolean"}),
-            category="folder", writes_vps=True)
-        self.register(create_spec, self._tool_folder_create)
-        list_spec = ToolSpec(
-            name="folder_list", description="List VPS folders for a user_key",
-            input_schema=_schema(user_key={"type": "string"}), category="folder")
-        self.register(list_spec, self._tool_folder_list)
-        self.register(ToolSpec(
-            name="acronous.folder.create", description="MCP alias for VPS folder_create",
-            input_schema=create_spec.input_schema, category="folder", writes_vps=True),
-            self._tool_folder_create)
-        self.register(ToolSpec(
-            name="acronous.folder.list", description="MCP alias for VPS folder_list",
-            input_schema=list_spec.input_schema, category="folder"),
-            self._tool_folder_list)
         # Documented `acronous.*` MCP aliases (match api.html / docs.html)
         self.register(ToolSpec(
-            name="acronous.folder.analyze", description="Analyze a VPS folder or inline file manifest",
+            name="acronous.folder.analyze", description="Analyze inline text/code files in-memory",
             input_schema=_schema(folder_name={"type": "string"}, user_key={"type": "string"},
                                  files={"type": "array"}, message={"type": "string"}),
             category="folder"), self._tool_folder_inspect)
@@ -619,63 +448,16 @@ class ToolRegistry:
                               "snippet": safe_text(r.get("snippet") or r.get("content"), 400)})
         return {"query": q, "results": clean}
 
-    def _tool_folder_inspect(self, args, workspace=None, user_key="shared", config=None, **_):
+    def _tool_folder_inspect(self, args, user_key="shared", config=None, **_):
         folder_name = safe_text(args.get("folder_name"), 120)
-        files = args.get("files")
+        files = args.get("files") or []
         source = "inline"
-        if not files and folder_name:
-            ws = workspace or FolderWorkspace(config=config)
-            manifest = ws.folder_manifest(user_key, folder_name)
-            files = manifest.get("files") or []
-            source = "vps_workspace"
         analysis = analyze_folder_files(
             files, folder_name=folder_name, user_key=user_key, source=source,
             max_files=getattr(config, "FOLDER_MAX_FILES_PER_FOLDER", 200) if config else 200,
             max_file_bytes=getattr(config, "FOLDER_MAX_FILE_BYTES", 262144) if config else 262144,
         )
         return dump_model(analysis)
-
-    def _tool_folder_plan(self, args, core=None, user_key="shared", **_):
-        plan = generate_folder_plan(
-            safe_text(args.get("prompt"), 1200),
-            folder_name=safe_text(args.get("folder_name"), 120),
-            existing_files=args.get("existing_files"),
-            core_engine=core,
-            llm_assist=bool(args.get("llm_assist", True)),
-            user_key=user_key,
-        )
-        return dump_model(plan)
-
-    def _tool_folder_create(self, args, workspace=None, core=None, user_key="shared", config=None, **_):
-        ws = workspace or FolderWorkspace(config=config)
-        prompt = safe_text(args.get("prompt"), 1200)
-        folder_name = safe_text(args.get("folder_name"), 120)
-        explicit_files = args.get("files")
-        dirs = args.get("folders") or []
-        if explicit_files:
-            plan = None
-            files = [{"path": f.get("path") or f.get("name"),
-                      "content": f.get("content", "")} for f in explicit_files if isinstance(f, dict)]
-        else:
-            plan = generate_folder_plan(
-                prompt, folder_name=folder_name,
-                existing_files=args.get("existing_files"),
-                core_engine=core, llm_assist=bool(args.get("llm_assist", True)),
-                user_key=user_key,
-            )
-            folder_name = folder_name or plan.folder_name
-            files = plan_to_files(plan, folder_name)
-            dirs = list(plan.directories)
-        if not folder_name:
-            folder_name = "project"
-        created = ws.create_folder(user_key, folder_name, files=files, folders=dirs)
-        return {"folder": created, "plan": dump_model(plan) if plan else None,
-                "response": f"Created VPS folder '{created['path']}' with {len(created['files'])} files."}
-
-    def _tool_folder_list(self, args, workspace=None, user_key="shared", config=None, **_):
-        ws = workspace or FolderWorkspace(config=config)
-        u = safe_text(args.get("user_key") or user_key, 120)
-        return {"user_key": ws.safe_user_key(u), "folders": ws.list_folders(u)}
 
     def _tool_http_fetch(self, args, **_):
         url = safe_text(args.get("url"), 600)
@@ -783,4 +565,4 @@ class ToolRegistry:
         }
 
 
-__all__ = ["ToolRegistry", "analyze_folder_files", "generate_folder_plan", "plan_to_files"]
+__all__ = ["ToolRegistry", "analyze_folder_files", "safe_rel_path"]

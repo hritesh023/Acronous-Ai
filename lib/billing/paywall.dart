@@ -16,7 +16,7 @@ class PaywallBus {
   }
 
   /// Root navigator key, exposed for non-widget producers that need to show
-  /// UI (e.g. the VPS folder browser in ChatProvider).
+  /// UI (e.g. paywall or account flows).
   static GlobalKey<NavigatorState>? get navigator => _nav;
 
   /// Returns true when [e] was a paywall AND navigation was triggered.

@@ -18,6 +18,7 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
   bool _isComposing = false;
   bool _showExtras = false;
   bool _isSyncingVoice = false;
+  bool _folderAllowed = false;
   String _lastSyncedVoiceText = '';
   bool _disposed = false;
 
@@ -25,12 +26,27 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _focusNode.addListener(_onFocusChanged);
+    _refreshFolderEntitlement();
+  }
+
+  void _onFocusChanged() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _refreshFolderEntitlement() async {
+    final chat = context.read<ChatProvider>();
+    final allowed = await chat.isFolderIntelligenceAllowed();
+    if (!_disposed && mounted && allowed != _folderAllowed) {
+      setState(() => _folderAllowed = allowed);
+    }
   }
 
   @override
   void dispose() {
     _disposed = true;
     WidgetsBinding.instance.removeObserver(this);
+    _focusNode.removeListener(_onFocusChanged);
     FocusManager.instance.primaryFocus?.unfocus();
     _focusNode.unfocus();
     _controller.dispose();
@@ -76,6 +92,7 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
     final chat = context.watch<ChatProvider>();
     final cs = Theme.of(context).colorScheme;
     final hasContent = _isComposing || chat.pendingAttachments.isNotEmpty;
+    final focused = _focusNode.hasFocus;
 
     if (chat.voiceText.isNotEmpty &&
         !_isSyncingVoice &&
@@ -114,36 +131,38 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
               _buildAttachmentChips(chat, cs),
             if (_showExtras && !chat.isLoading)
               _buildExtrasRow(chat, cs),
-            Container(
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 160),
               decoration: BoxDecoration(
-                color: cs.surfaceContainerHighest.withValues(alpha: 0.15),
-                borderRadius:
-                    BorderRadius.circular(AppDimens.inputBarRadius),
+                color: cs.surfaceContainerLowest,
+                borderRadius: BorderRadius.circular(24),
                 border: Border.all(
-                  color: cs.outlineVariant.withValues(alpha: 0.15),
+                  color: focused
+                      ? cs.primary.withValues(alpha: 0.55)
+                      : cs.outlineVariant,
+                  width: focused ? 1.4 : 1,
                 ),
+                boxShadow: [
+                  BoxShadow(
+                    color: Theme.of(context).brightness == Brightness.dark
+                        ? Colors.black.withValues(alpha: 0.22)
+                        : cs.onSurface.withValues(alpha: 0.05),
+                    blurRadius: focused ? 16 : 8,
+                    offset: const Offset(0, 2),
+                  ),
+                ],
               ),
               child: Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
+                crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
-                  InkWell(
-                    borderRadius: BorderRadius.circular(10),
-                    onTap: () => setState(() => _showExtras = !_showExtras),
-                    child: Container(
-                      width: AppDimens.inputIconSize,
-                      height: AppDimens.inputIconSize,
-                      margin: const EdgeInsets.only(left: 3, bottom: 3),
-                      alignment: Alignment.center,
-                      child: Icon(
-                        _showExtras
-                            ? Icons.close_rounded
-                            : Icons.add_rounded,
-                        size: AppDimens.inputIconInnerSize,
-                        color: _showExtras
-                            ? cs.primary
-                            : cs.onSurfaceVariant.withValues(alpha: 0.6),
-                      ),
-                    ),
+                  _composerIconButton(
+                    icon: _showExtras ? Icons.close_rounded : Icons.add_rounded,
+                    color: _showExtras ? cs.primary : cs.onSurfaceVariant,
+                    tooltip: _showExtras ? 'Close attachments' : 'Attach',
+                    onTap: () async {
+                      if (!_showExtras) await _refreshFolderEntitlement();
+                      if (mounted) setState(() => _showExtras = !_showExtras);
+                    },
                   ),
                   const SizedBox(width: AppDimens.gapXS),
                   Expanded(
@@ -157,14 +176,16 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
                         textInputAction: TextInputAction.send,
                         onChanged: _onChanged,
                         onSubmitted: (v) => _sendText(v.trim()),
-                        readOnly: false,
-                        decoration: const InputDecoration(
+                        style: TextStyle(color: cs.onSurface, fontSize: 15),
+                        decoration: InputDecoration(
                           hintText: AppStrings.messageHint,
+                          hintStyle: TextStyle(
+                              color: cs.onSurfaceVariant.withValues(alpha: 0.75)),
                           border: InputBorder.none,
                           filled: false,
-                          contentPadding: EdgeInsets.symmetric(
+                          contentPadding: const EdgeInsets.symmetric(
                             horizontal: 4,
-                            vertical: 9,
+                            vertical: 12,
                           ),
                         ),
                       ),
@@ -176,67 +197,43 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
                     Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                          InkWell(
-                            borderRadius: BorderRadius.circular(10),
-                            onTap: () => chat.startVoiceInput(),
-                            child: Container(
-                              width: AppDimens.inputIconSize,
-                              height: AppDimens.inputIconSize,
-                              margin: const EdgeInsets.only(bottom: 3),
-                              alignment: Alignment.center,
-                              child: Icon(
-                                Icons.mic_outlined,
-                                size: AppDimens.inputIconInnerSize - 2,
-                                color: cs.onSurfaceVariant
-                                    .withValues(alpha: 0.6),
-                              ),
-                            ),
-                          ),
-                          InkWell(
-                            borderRadius: BorderRadius.circular(10),
-                            onTap: () => chat.analyzeWithCamera(context),
-                            child: Container(
-                              width: AppDimens.inputIconSize,
-                              height: AppDimens.inputIconSize,
-                              margin: const EdgeInsets.only(bottom: 3),
-                              alignment: Alignment.center,
-                              child: Icon(
-                                Icons.camera_alt_rounded,
-                                size: AppDimens.inputIconInnerSize - 2,
-                                color: cs.onSurfaceVariant
-                                    .withValues(alpha: 0.6),
-                              ),
-                            ),
-                          ),
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 3, right: 3),
-                            child: Material(
-                              color: chat.isLoading
-                                  ? cs.error.withValues(alpha: 0.15)
-                                  : (hasContent ? cs.primary : Colors.transparent),
-                              borderRadius: BorderRadius.circular(10),
-                              child: InkWell(
-                                borderRadius: BorderRadius.circular(10),
-                                onTap: chat.isLoading
-                                    ? () => chat.cancelGeneration()
-                                    : _sendText,
-                              child: Container(
-                                width: AppDimens.inputIconSize,
-                                height: AppDimens.inputIconSize,
-                                alignment: Alignment.center,
+                        _composerIconButton(
+                          icon: Icons.mic_none_rounded,
+                          color: cs.onSurfaceVariant,
+                          tooltip: 'Voice input',
+                          onTap: () => chat.startVoiceInput(),
+                        ),
+                        _composerIconButton(
+                          icon: Icons.camera_alt_outlined,
+                          color: cs.onSurfaceVariant,
+                          tooltip: 'Camera',
+                          onTap: () => chat.analyzeWithCamera(context),
+                        ),
+                        Padding(
+                          padding: const EdgeInsets.only(right: 5, left: 2),
+                          child: Material(
+                            color: chat.isLoading
+                                ? cs.error.withValues(alpha: 0.14)
+                                : (hasContent
+                                    ? cs.primary
+                                    : cs.surfaceContainerHighest),
+                            borderRadius: BorderRadius.circular(20),
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(20),
+                              onTap: chat.isLoading
+                                  ? () => chat.cancelGeneration()
+                                  : _sendText,
+                              child: SizedBox(
+                                width: 40,
+                                height: 40,
                                 child: chat.isLoading
-                                    ? Icon(
-                                        Icons.stop_rounded,
-                                        size: AppDimens.inputIconInnerSize - 2,
-                                        color: cs.error,
-                                      )
+                                    ? Icon(Icons.stop_rounded, size: 19, color: cs.error)
                                     : Icon(
                                         Icons.arrow_upward_rounded,
-                                        size: AppDimens.inputIconInnerSize - 2,
+                                        size: 20,
                                         color: hasContent
                                             ? cs.onPrimary
-                                            : cs.onSurfaceVariant
-                                                .withValues(alpha: 0.6),
+                                            : cs.onSurfaceVariant.withValues(alpha: 0.6),
                                       ),
                               ),
                             ),
@@ -253,9 +250,29 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
     );
   }
 
+  Widget _composerIconButton({
+    required IconData icon,
+    required Color color,
+    required VoidCallback onTap,
+    String? tooltip,
+  }) {
+    return Tooltip(
+      message: tooltip ?? '',
+      child: InkWell(
+        borderRadius: BorderRadius.circular(20),
+        onTap: onTap,
+        child: SizedBox(
+          width: 40,
+          height: 40,
+          child: Icon(icon, size: 21, color: color),
+        ),
+      ),
+    );
+  }
+
   Widget _buildAttachmentChips(ChatProvider chat, ColorScheme cs) {
     return Container(
-      padding: const EdgeInsets.only(bottom: 5),
+      padding: const EdgeInsets.only(bottom: 8, left: 4),
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: Row(
@@ -264,17 +281,17 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
               final att = chat.pendingAttachments[i];
               final isImage = att.type == AttachmentType.image && att.bytes != null;
               return Padding(
-                padding: const EdgeInsets.only(right: 5),
+                padding: const EdgeInsets.only(right: 8),
                 child: isImage
                     ? _buildImagePreviewChip(att, i, chat, cs)
                     : Chip(
                         avatar: Text(att.iconLabel,
                             style: const TextStyle(fontSize: AppDimens.fontSizeMD)),
                         label: Text(
-                          att.name.length > 16
-                              ? '${att.name.substring(0, 13)}...'
+                          att.name.length > 20
+                              ? '${att.name.substring(0, 17)}...'
                               : att.name,
-                          style: const TextStyle(fontSize: AppDimens.fontSizeSM),
+                          style: const TextStyle(fontSize: 12),
                         ),
                         deleteIcon: const Icon(Icons.close_rounded,
                             size: AppDimens.iconSmall),
@@ -291,26 +308,26 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
               );
             }),
             ActionChip(
-              avatar: Icon(Icons.auto_awesome, size: 16,
+              avatar: Icon(Icons.auto_awesome_outlined, size: 16,
                   color: chat.isLoading ? cs.onSurfaceVariant.withValues(alpha: 0.3) : cs.primary),
               label: Text(
                 AppStrings.analyzeImage,
                 style: TextStyle(
-                  fontSize: AppDimens.fontSizeSM,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
                   color: chat.isLoading ? cs.onSurfaceVariant.withValues(alpha: 0.3) : cs.primary,
                 ),
               ),
               onPressed: chat.isLoading ? null : () => chat.sendPendingAnalysis(),
               visualDensity: VisualDensity.compact,
               materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              padding: const EdgeInsets.symmetric(
-                  horizontal: AppDimens.paddingSM),
+              padding: const EdgeInsets.symmetric(horizontal: 8),
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(16),
                 side: BorderSide(
                   color: chat.isLoading
-                      ? cs.onSurfaceVariant.withValues(alpha: 0.1)
-                      : cs.primary.withValues(alpha: 0.3),
+                      ? cs.outlineVariant
+                      : cs.primary.withValues(alpha: 0.35),
                 ),
               ),
             ),
@@ -353,40 +370,37 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
     );
   }
 
+  /// Attachments available in the plus menu.
+  /// Local folder analysis is a paid-only capability; VPS folders are removed
+  /// entirely (the Contabo VPS is a private brain, never public storage).
   Widget _buildExtrasRow(ChatProvider chat, ColorScheme cs) {
     return Container(
-      padding: const EdgeInsets.only(bottom: AppDimens.paddingSM),
+      padding: const EdgeInsets.only(bottom: 10),
       child: Wrap(
         alignment: WrapAlignment.center,
-        spacing: AppDimens.gapLG,
-        runSpacing: AppDimens.gapSM,
+        spacing: 10,
+        runSpacing: 8,
         children: [
           _ExtrasButton(
-            icon: Icons.photo_library_rounded,
+            icon: Icons.photo_library_outlined,
             label: AppStrings.galleryBtn,
-            color: cs.secondary,
+            color: cs.primary,
             onTap: () => chat.pickImage(ImageSource.gallery),
           ),
           _ExtrasButton(
             icon: Icons.attach_file_rounded,
             label: AppStrings.filesBtn,
-            color: cs.error,
+            color: cs.tertiary,
             onTap: () => chat.pickFile(),
           ),
-          _ExtrasButton(
-            icon: Icons.folder_open_rounded,
-            label: 'Folder',
-            color: cs.primary,
-            tooltip: 'Attach folder (Pro / Ultra)',
-            onTap: () => chat.pickFolder(),
-          ),
-          _ExtrasButton(
-            icon: Icons.folder_shared_outlined,
-            label: 'VPS folders',
-            color: cs.tertiary,
-            tooltip: 'Browse folders on your Acronous VPS (Pro / Ultra)',
-            onTap: () => chat.pickVpsFolder(),
-          ),
+          if (_folderAllowed)
+            _ExtrasButton(
+              icon: Icons.folder_open_outlined,
+              label: 'Folder',
+              color: cs.secondary,
+              tooltip: 'Attach local folder (Pro / Ultra)',
+              onTap: () => chat.pickFolder(),
+            ),
         ],
       ),
     );
@@ -394,12 +408,12 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
 
   Widget _buildMicActiveButton(ColorScheme cs, ChatProvider chat) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 3, right: 3),
+      padding: const EdgeInsets.only(right: 5),
       child: Material(
         color: cs.error,
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(20),
         child: InkWell(
-          borderRadius: BorderRadius.circular(10),
+          borderRadius: BorderRadius.circular(20),
           onTap: () {
             final text = chat.voiceText;
             chat.stopVoiceInput();
@@ -415,15 +429,10 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
               });
             }
           },
-          child: Container(
-            width: AppDimens.inputIconSize,
-            height: AppDimens.inputIconSize,
-            alignment: Alignment.center,
-            child: const Icon(
-              Icons.stop_rounded,
-              size: AppDimens.inputIconInnerSize - 2,
-              color: Colors.white,
-            ),
+          child: const SizedBox(
+            width: 40,
+            height: 40,
+            child: Icon(Icons.stop_rounded, size: 19, color: Colors.white),
           ),
         ),
       ),
@@ -448,30 +457,34 @@ class _ExtrasButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    Widget button = InkWell(
-      borderRadius: BorderRadius.circular(10),
-      onTap: onTap,
-      child: Container(
-        padding:
-            const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(10),
-          color: color.withValues(alpha: 0.08),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 16, color: color),
-            const SizedBox(width: AppDimens.gapSM),
-            Text(
-              label,
-              style: TextStyle(
-                color: color,
-                fontWeight: FontWeight.w500,
-                fontSize: AppDimens.fontSizeSM - 0.5,
+    final cs = Theme.of(context).colorScheme;
+    Widget button = Material(
+      color: cs.surfaceContainerLowest,
+      borderRadius: BorderRadius.circular(12),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: cs.outlineVariant),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 18, color: color),
+              const SizedBox(width: 8),
+              Text(
+                label,
+                style: TextStyle(
+                  color: cs.onSurface,
+                  fontWeight: FontWeight.w500,
+                  fontSize: 13,
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

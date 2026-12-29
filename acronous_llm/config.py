@@ -100,7 +100,7 @@ class AcronousConfig:
         self.LLM_API_KEY = os.getenv("ACRONOUS_LLM_API_KEY", "")
         self.LLM_API_URL = os.getenv("ACRONOUS_LLM_API_URL", "")
         self.EMBED_MODEL = os.getenv("ACRONOUS_EMBED_MODEL", "all-MiniLM-L6-v2")
-        self.VISION_MODEL = os.getenv("ACRONOUS_VISION_MODEL", "microsoft/resnet-50")
+        self.VISION_MODEL = os.getenv("ACRONOUS_VISION_MODEL", "qwen3-vl:2b-instruct")
         self.STT_MODEL = os.getenv("ACRONOUS_STT_MODEL", "base")
         self.SEARCH_PROVIDER = os.getenv("ACRONOUS_SEARCH", "auto")
         self.SERPAPI_KEY = os.getenv("SERPAPI_KEY", os.getenv("ACRONOUS_SERPAPI_KEY", ""))
@@ -113,7 +113,7 @@ class AcronousConfig:
         self.TEMPERATURE = float(os.getenv("ACRONOUS_TEMPERATURE", "0.5"))
         self.MAX_TOKENS = int(os.getenv("ACRONOUS_MAX_TOKENS", "4096"))
         self.ENABLE_WEB = os.getenv("ACRONOUS_ENABLE_WEB", "true").lower() == "true"
-        self.ENABLE_VISION = os.getenv("ACRONOUS_ENABLE_VISION", "false").lower() == "true"
+        self.ENABLE_VISION = os.getenv("ACRONOUS_ENABLE_VISION", "true").lower() == "true"
         self.ENABLE_VOICE = os.getenv("ACRONOUS_ENABLE_VOICE", "false").lower() == "true"
         self.SYSTEM_PROMPT = os.getenv("ACRONOUS_SYSTEM_PROMPT", "")
 
@@ -227,21 +227,9 @@ class AcronousConfig:
         self.FLOWISE_API_KEY = os.getenv("FLOWISE_API_KEY", "")
         self.LANGFLOW_HOST = os.getenv("LANGFLOW_HOST", "")
         self.LANGFLOW_API_KEY = os.getenv("LANGFLOW_API_KEY", "")
-        # VPS folder workspace quotas (fixed 300GB disk, 40GB free floor)
-        self.FOLDER_ROOT = os.getenv("ACRONOUS_FOLDER_ROOT", "")
-        self.FOLDER_MAX_TOTAL_MB = int(os.getenv("ACRONOUS_FOLDER_MAX_TOTAL_MB", "2048"))
-        self.FOLDER_MAX_USER_MB = int(os.getenv("ACRONOUS_FOLDER_MAX_USER_MB", "256"))
-        self.FOLDER_MAX_FOLDERS_PER_USER = int(os.getenv("ACRONOUS_FOLDER_MAX_FOLDERS_PER_USER", "50"))
-        self.FOLDER_MAX_FILES_PER_FOLDER = int(os.getenv("ACRONOUS_FOLDER_MAX_FILES_PER_FOLDER", "200"))
-        self.FOLDER_MAX_FILE_BYTES = int(os.getenv("ACRONOUS_FOLDER_MAX_FILE_BYTES", "262144"))
-        self.FOLDER_MAX_NAME_CHARS = int(os.getenv("ACRONOUS_FOLDER_MAX_NAME_CHARS", "80"))
-        self.FOLDER_MAX_DEPTH = int(os.getenv("ACRONOUS_FOLDER_MAX_DEPTH", "8"))
-        self.FOLDER_MIN_FREE_GB = float(os.getenv("ACRONOUS_FOLDER_MIN_FREE_GB", "40"))
         # VPS-local entitlements + trusted internal sync (no Cloudflare KV)
         self.SYNC_SECRET = os.getenv("ACRONOUS_SYNC_SECRET", "")
         self.INTERNAL_SECRET = os.getenv("ACRONOUS_INTERNAL_SECRET", "")
-        self.FOLDER_GATE = os.getenv("ACRONOUS_FOLDER_GATE", "true").lower() == "true"
-        self.FOLDER_PLANS = os.getenv("ACRONOUS_FOLDER_PLANS", "ai_pro_monthly,ai_ultra_monthly")
         self.BILLING_STATUS_URL = os.getenv("ACRONOUS_BILLING_STATUS_URL", "")
 
     def load_env_file(self):

@@ -35,10 +35,6 @@ SPECIALIST_ROLES: Dict[str, Dict[str, str]] = {
         "description": "Reviews or writes compact, production-ready code.",
         "prompt": "You are a concise coder. Provide complete minimal code in a fenced block, no comments by default.",
     },
-    "folder_agent": {
-        "description": "Structures safe folder trees and file organization.",
-        "prompt": "You organize folder trees. Return a short list of relative paths with one-line purposes. No absolute paths or '..'.",
-    },
     "critic": {
         "description": "Checks answers for errors, safety and completeness.",
         "prompt": "You are a strict reviewer. List at most 3 concrete issues or confirm 'looks good'.",
@@ -86,8 +82,6 @@ class A2ACoordinator:
     def select_roles(self, query: str) -> List[str]:
         q = str(query or "").lower()
         roles: List[str] = []
-        if any(w in q for w in ("folder", "project", "tree", "files", " scaffold", "create app")):
-            roles.append("folder_agent")
         if any(w in q for w in ("code", "function", "bug", "script", "implement", "python", "dart")):
             roles.append("coder")
         if any(w in q for w in ("latest", "research", "search", "find", "news", "source")):
@@ -116,7 +110,7 @@ class A2ACoordinator:
                 llm = getattr(self.core, "llm", None) if self.core is not None else None
                 if llm is not None:
                     sampling_task = ("code" if role == "coder" else
-                                     "deterministic" if role in ("critic", "folder_agent", "planner")
+                                     "deterministic" if role in ("critic", "planner")
                                      else "reasoning")
                     sampling = llm.sampling_for_task(sampling_task)
                     text = llm.generate(
@@ -147,8 +141,6 @@ class A2ACoordinator:
             return f"1. Clarify goal: {t}\n2. Gather relevant context\n3. Produce a concise answer"
         if role == "critic":
             return "Check that claims are grounded in provided context and avoid unsupported specifics."
-        if role == "folder_agent":
-            return "README.md, src/main.py, config.json, tests/test_main.py (all relative, traversal-safe)"
         if role == "coder":
             return "Implement minimal, complete code with no unnecessary comments and validate inputs."
         if role == "analyst":

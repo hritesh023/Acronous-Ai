@@ -1,94 +1,61 @@
 # Acronous AI Image Editing Guide
 
-## Architecture Overview
+## Architecture Overview (fully self-hosted, CPU-only)
 
 ```
-User uploads image + edit prompt
-  │
-  ├─► Flutter Frontend (chat_provider.dart)
-  │   ├─ Detects edit intent via keyword matching
-  │   └─ Calls /v1/image/edit (120s timeout)
-  │
-  └─► Cloudflare Worker (cloudflare-worker.js)
-      │
-      ├─ Strategy 1: Python Service (if EDITOR_SERVICE_URL set)
-      │   └─ image-service/app.py (rembg + Pillow + CLIP + SD + Real-ESRGAN)
-      │
-      ├─ Strategy 2: Workers AI Inpainting (dimension-matched mask)
-      │   ├─ Reads image dimensions from binary header (JPEG/PNG/WebP)
-      │   ├─ Creates pixel-level mask at exact image dimensions
-      │   └─ Uses @cf/runwayml/stable-diffusion-v1-5-inpainting
-      │
-      ├─ Strategy 3: Vision-Guided Python Service
-      │   ├─ Ollama vision analyzes image + intent
-      │   ├─ Python service applies intelligent edits
-      │   ├─ Craft edit prompt with LLM
-      │   └─ Send enhanced prompt + image to Python service
-      │
-      └─ Strategy 4: Apology
-          └─ If all strategies fail, return natural apology text
+User uploads image + request (Flutter chat_provider.dart)
+  └─► POST /v1/image/smart-edit  (Cloudflare Worker, cloudflare-worker.js)
+        ├─ Empty message  ─► analyzeImageWithVision()
+        │                      ├─ tryBrainVision(mode="deep")  [qwen3-vl:2b-instruct, <=384px]
+        │                      ├─ direct native Ollama /api/chat (stream:true, think:false)
+        │                      └─ tryBrainVision(mode="fast")  [deterministic CPU features]
+        ├─ Analyze intent ─► fastVisionFromMessages() → same native vision pipeline
+        ├─ Generate intent ─► tryGenerateEndpoint() → image-service /generate-image
+        └─ Edit / Redesign ─► tryEditWithFallback()
+                               ├─ Whole-image restyle → /edit-diffusion (aspect-preserving)
+                               ├─ Background change  → /background/edit (rembg + compositing)
+                               ├─ Python editing     → /edit (async job polling)
+                               └─ Vision-localized   → /vision/edit (bbox localization)
 ```
 
-## Python Microservice (`image-service/`)
+No external/rate-limited model services are used. All inference runs on the private Contabo VPS.
 
-A FastAPI service that provides:
-- **rembg segmentation** (CPU) — clothing/person/foreground masks
-- **Smart recoloring** (CPU) — color palette transfer based on edit description
-- **SD Inpainting** (CPU) — Stable Diffusion local model
-- **Image generation** (CPU) — photorealistic by default
-- **Real-ESRGAN upscaling** (CPU)
-- **CLIP analysis** (CPU)
-- **Voice TTS** — Edge-TTS (300+ Microsoft Neural TTS voices)
-- **Voice editing** — pydub + soundfile (trim, speed, volume)
-- **Video frames** — MoviePy assembly from SD-generated frames
+## Python Image Service (`image-service/app.py`)
+
+- **Segmentation** (CPU): `rembg` (`u2net`, `u2net_cloth_seg`), person/cloth/skin masks.
+- **Style/material transfer** (CPU, geometry-safe): `_style_to_realistic_intent()` + `_realistic_cloth_transfer()`
+  — for prompts like "change this animated suit to realistic cloth", keeps the exact silhouette,
+  folds, pose, lighting and background while adding realistic woven-fabric detail.
+- **Garment replacement** (CPU): `_inpaint_garment_swap()` with `_sd_aspect_dims()` (no square stretch),
+  `_refine_cloth_mask()` (cloth-seg ∩ person silhouette ∩ skin protection),
+  and `_build_inpaint_garment_prompt()` grounded in `_describe_scene_context()` (lighting/palette).
+- **Recolor, remove, background replace, upscale, TTS, video** — all local.
+
+### Key helpers
+| Helper | Purpose |
+|---|---|
+| `normalizeVisionMessages()` (worker) | Converts OpenAI `image_url` parts to Ollama native `images:[b64]` |
+| `callOllamaVision()` (worker) | Brain deep VLM → direct native Ollama → deterministic fallback |
+| `tryBrainVision()` (worker) | Calls brain `/v1/vision/analyze` with `mode:"deep"` or `"fast"` |
+| `_sd_aspect_dims()` (app.py) | Aspect-preserving multiples-of-8 SD dimensions |
+| `_style_to_realistic_intent()` | Distinguishes material transfer from garment-type replacement |
+| `_realistic_cloth_transfer()` | Fabric weave + CLAHE + luminance harmonization (no geometry change) |
+| `_refine_cloth_mask()` | Combines proportional mask with `u2net_cloth_seg` and person silhouette |
+| `_describe_scene_context()` | Derives lighting/temperature cues from the source photo |
+| `parseEditTarget()` (worker) | Classifies prompt into clothing/background/face/hair/color/auto |
 
 ### Deploy to Contabo VPS
-
 ```bash
 cd contabo-vps
-# Set EDITOR_SERVICE_URL in .env
 cp .env.example .env
-nano .env
-# Set EDITOR_SERVICE_URL=http://localhost:7860
-
-# Start all services
+# set EDITOR_SERVICE_URL, ACRONOUS_INTERNAL_SECRET, ACRONOUS_SYNC_SECRET
 docker compose up -d --build
 ```
 
-### API Endpoints
-| Endpoint | Method | Description |
-|---|---|---|
-| `/edit` | POST | Edit image with prompt (multipart) |
-| `/generate` | POST | Generate image from prompt |
-| `/generate-photorealistic` | POST | Generate photorealistic image |
-| `/segment` | POST | Get segmentation mask |
-| `/remove-bg` | POST | Remove background |
-| `/upscale` | POST | Upscale image with Real-ESRGAN |
-| `/analyze` | POST | Analyze image with CLIP |
-| `/generate-video` | POST | Generate video from prompt |
-| `/tts` | POST | Text-to-speech |
-| `/voice/edit` | POST | Edit voice/audio |
-| `/health` | GET | Health check |
-| `/capabilities` | GET | List capabilities |
-
-## Key Functions (cloudflare-worker.js)
-
-| Function | Purpose |
-|---|---|
-| `getImageDimensions()` | Reads JPEG/PNG/WebP pixel dimensions from binary header |
-| `createEditMask()` | Creates pixel-level grayscale mask at exact image dimensions |
-| `tryEditorService()` | Calls Python microservice (rembg + Pillow + SD) |
-| `analyzeImageWithVision()` | Uses Contabo Ollama (LLaVA) vision model to describe image |
-| `buildEditPrompt()` | Crafts precise edit instruction with vision context |
-| `parseEditTarget()` | Classifies prompt into clothing/background/face/hair/color/auto |
-| `tryWorkersAIInpaint()` | CF Workers AI inpainting with dimension-matched mask |
-
 ## Working Edit Examples
-
-- "edit this image to replace the dress with a formal suit"
+- "change this animated suit to realistic cloth" (geometry-preserving fabric transfer)
+- "replace the dress with a formal suit" (aspect-preserving SD garment inpaint)
 - "change the background to a beach sunset"
-- "make this look like a cartoon"
+- "make this look like an oil painting"
 - "change the shirt to blue"
 - "remove the person in the background"
-- "add a hat to the person"
-- "convert to oil painting style"

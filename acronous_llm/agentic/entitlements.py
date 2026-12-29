@@ -1,4 +1,4 @@
-"""VPS-local folder intelligence entitlements (no Cloudflare dependency).
+"""VPS-local inline folder analysis entitlements (no Cloudflare dependency).
 
 Plan state lives in DATA_DIR/agentic/entitlements.db and is written only by
 trusted billing sync (`X-Acronous-Sync-Secret`). Navigwiz is exempted via the
@@ -22,13 +22,13 @@ logger = logging.getLogger(__name__)
 
 UPGRADE_URL = "https://acronous.com/pricing.html#ai"
 PAYWALL_RESPONSE = (
-    "AI folder creation and analysis is included with Acronous AI Pro and Ultra."
+    "AI folder analysis is included with Acronous AI Pro and Ultra."
 )
 DEFAULT_PRO_PLANS = ("ai_pro_monthly", "ai_ultra_monthly")
 
 
 class FolderPaywall(Exception):
-    """Raised when folder intelligence is gated for a non-Pro/Ultra user."""
+    """Raised when inline folder analysis is gated for a non-Pro/Ultra user."""
     code = "paywall"
     status_code = 402
 
@@ -197,7 +197,7 @@ class FolderEntitlements:
         if self.config is not None and getattr(self.config, "INTERNAL_SECRET", None):
             secret = str(self.config.INTERNAL_SECRET)
         # Trusted internal callers have already enforced their own billing
-        # (Navigwiz free folder tier / Acronous API-key credits / Pro plan).
+        # (Acronous API-key credits / Pro plan).
         if (secret and internal_key and source in ("navigwiz", "acronous_mcp", "acronous_ai")
                 and hmac.compare_digest(str(internal_key).encode("utf-8", "replace"),
                                         str(secret).encode("utf-8", "replace"))):

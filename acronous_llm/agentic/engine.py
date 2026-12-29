@@ -1,6 +1,6 @@
 """AcronousAgenticEngine — wires the full self-hosted agentic stack together.
 
-All runtime state (folders, traces, memory, vectors, entitlements, checkpoints)
+All runtime state (traces, memory, vectors, entitlements, checkpoints)
 is stored on the Contabo VPS under DATA_DIR. No Cloudflare Workers/KV required.
 """
 import logging
@@ -17,11 +17,10 @@ from acronous_llm.agentic.mcp import AcronousMcpClient, AcronousMcpServer
 from acronous_llm.agentic.memory import MemoryAdapter
 from acronous_llm.agentic.observability import TraceCollector, current_collector
 from acronous_llm.agentic.schemas import ToolCall
-from acronous_llm.agentic.tools import ToolRegistry, analyze_folder_files, generate_folder_plan, plan_to_files
+from acronous_llm.agentic.tools import ToolRegistry, analyze_folder_files
 from acronous_llm.agentic.utils import dump_model, guard_agentic_output, safe_text, truncate
 from acronous_llm.agentic.vector import VectorBackend
 from acronous_llm.agentic.workflows import WorkflowConnector
-from acronous_llm.agentic.workspace import FolderStorageFull, FolderWorkspace
 
 logger = logging.getLogger(__name__)
 
@@ -56,14 +55,13 @@ class AcronousAgenticEngine:
             trace_limit=getattr(self.config, "AGENTIC_TRACE_MAX", 500),
             export_timeout=getattr(self.config, "AGENTIC_EXPORTER_TIMEOUT_S", 1.0),
         )
-        self.workspace = FolderWorkspace(config=self.config)
         self.entitlements = FolderEntitlements(config=self.config)
         self.memory = MemoryAdapter(config=self.config, core_engine=core_engine)
         self.vector = VectorBackend(config=self.config)
         self.context = ContextAssembler(config=self.config, core_engine=core_engine)
         self.tools = ToolRegistry(
             core_engine=core_engine, config=self.config,
-            workspace=self.workspace, memory_adapter=self.memory,
+            memory_adapter=self.memory,
             vector_backend=self.vector,
         )
         self.workflows = WorkflowConnector(config=self.config)
@@ -104,8 +102,6 @@ class AcronousAgenticEngine:
                 "max_delegates": getattr(cfg, "AGENTIC_MAX_DELEGATES", 2),
                 "context_tokens": getattr(cfg, "AGENTIC_CONTEXT_TOKEN_BUDGET", 1800),
             },
-            "folder_gate": bool(getattr(cfg, "FOLDER_GATE", True)),
-            "storage": self.workspace.stats(),
         }
 
     def list_traces(self, limit: int = 50) -> List[Dict[str, Any]]:
@@ -127,8 +123,6 @@ class AcronousAgenticEngine:
         q = str(query or "").lower()
         if _GREETING_RE.match(str(query or "")):
             return "greeting"
-        if any(w in q for w in ("folder", "scaffold", "file tree", "project structure")):
-            return "folder"
         if any(w in q for w in ("summarize", "summary", "tldr")):
             return "summarize"
         if any(w in q for w in ("mcp",)):
@@ -149,10 +143,6 @@ class AcronousAgenticEngine:
         plan = []
         if intent == "greeting":
             pass
-        elif intent == "folder":
-            plan.append(("folder_inspect", {"folder_name": state.get("folder_name", ""),
-                                            "files": state.get("files") or []}))
-            plan.append(("folder_plan", {"prompt": query}))
         elif intent == "research":
             plan.append(("web_search", {"query": query, "max_results": 3}))
             plan.append(("rag_search", {"query": query, "k": 3}))
@@ -164,7 +154,7 @@ class AcronousAgenticEngine:
             else:
                 plan.append(("memory_recall", {"query": query}))
         elif intent == "mcp":
-            plan.append(("mcp_call", {"name": state.get("mcp_tool", "folder_list"),
+            plan.append(("mcp_call", {"name": state.get("mcp_tool", "acronous.chat"),
                                       "arguments": state.get("mcp_arguments", {})}))
         elif intent == "workflow":
             plan.append(("workflow_trigger", {"platform": state.get("platform", "n8n"),
@@ -202,7 +192,6 @@ class AcronousAgenticEngine:
             query, session_id=str(state.get("session_id") or "default"),
             messages=state.get("messages"),
             rag_snippets=rag, memory_items=mem,
-            folder_inventory=state.get("folder_inventory"),
             extra_context=state.get("context"),
         )
         return {"assembled": assembled, "prompt": self.context.to_prompt(assembled),
@@ -233,9 +222,6 @@ class AcronousAgenticEngine:
             if name not in used:
                 used.append(name)
             sp.output_summary = truncate(str(res.payload()), 200)
-            if res.code == FolderStorageFull.code:
-                state["storage_error"] = res.error
-                break
         state["tool_loops"] = int(state.get("tool_loops", 0)) + 1
         return {"tool_results": results, "tools_used": used, "more_tools": False}
 
@@ -270,8 +256,6 @@ class AcronousAgenticEngine:
 
     def _deterministic_response(self, state: Dict[str, Any]) -> str:
         query = safe_text(state.get("query"), 400)
-        if state.get("storage_error"):
-            return FolderStorageFull().user_message
         results = state.get("tool_results") or []
         bits = []
         for r in results:
@@ -299,15 +283,13 @@ class AcronousAgenticEngine:
         if bits:
             return ("Here's what I found:\n" + "\n".join("- " + b for b in bits[:4]))[:2500]
         return (f"I'm ready to help with '{query[:140]}'. The local model is temporarily "
-                "unavailable, so ask me to inspect a VPS folder or try again shortly.")
+                "unavailable, so please try again shortly.")
 
     def _node_respond(self, state: Dict[str, Any]) -> Dict[str, Any]:
         query = safe_text(state.get("query"), 4000)
         if _GREETING_RE.match(query):
-            return {"response": "Hi! I'm Acronous AI — ask me to research, plan, or build a folder on the VPS.",
+            return {"response": "Hi! I'm Acronous AI — ask me anything, and I'll help you with it.",
                     "tokens_in": estimate_tokens(query), "tokens_out": 20}
-        if state.get("storage_error"):
-            return {"response": FolderStorageFull().user_message, "error": "storage_limit"}
         persona = self.context.static_persona()
         prompt = state.get("prompt") or query
         tool_bits = []
@@ -400,19 +382,10 @@ class AcronousAgenticEngine:
                                               query=message or fname,
                                               meta={"folder": fname, "source": safe_text(source, 60)}) as trace:
             collector = current_collector()
-            source_kind = "inline"
-            manifest = None
-            if not files and fname:
-                with collector.span("workspace:manifest", kind="workspace",
-                                    input_summary=fname) as sp:
-                    manifest = self.workspace.folder_manifest(u, fname)
-                    files = manifest.get("files") or []
-                    source_kind = "vps_workspace"
-                    sp.output_summary = f"{len(files)} files"
             with collector.span("folder:inspect", kind="tool",
                                 input_summary=truncate(fname, 160)) as sp:
                 analysis = analyze_folder_files(
-                    files, folder_name=fname or "inline", user_key=u, source=source_kind,
+                    files, folder_name=fname or "inline", user_key=u, source="inline",
                     max_files=getattr(self.config, "FOLDER_MAX_FILES_PER_FOLDER", 200),
                     max_file_bytes=getattr(self.config, "FOLDER_MAX_FILE_BYTES", 262144),
                 )
@@ -439,79 +412,7 @@ class AcronousAgenticEngine:
                 "tree": analysis.tree, "files": ad["files"],
                 "key_findings": analysis.key_findings,
                 "recommendations": analysis.recommendations,
-                "source": source_kind, "session_id": safe_text(session_id, 120),
-                "trace_id": trace.trace_id, "trace": tp, "spans": tp["spans"],
-                "latency_ms": tp["latency_ms"],
-            }
-
-    def plan_folder(self, prompt: str, folder_name: str = "", existing_files: Any = None,
-                    session_id: str = "default", source: str = "unknown",
-                    user_key: str = "shared", llm_assist: bool = True) -> Dict[str, Any]:
-        p = safe_text(prompt, 1200)
-        u = safe_text(user_key or "shared", 120)
-        with self.trace_collector.start_trace("agentic.folder.plan", session_id=session_id,
-                                              query=p, meta={"source": safe_text(source, 60)}) as trace:
-            with current_collector().span("folder:plan", kind="tool", input_summary=truncate(p, 200)) as sp:
-                plan = generate_folder_plan(
-                    p, folder_name=safe_text(folder_name, 120), existing_files=existing_files,
-                    core_engine=self.core, llm_assist=llm_assist, user_key=u,
-                )
-                sp.output_summary = f"{len(plan.files)} files ({plan.generated_by})"
-            pd = dump_model(plan)
-            response = (f"Proposed folder '{plan.folder_name}' ({len(plan.files)} files, "
-                        f"{len(plan.directories)} directories):\n"
-                        + "\n".join("- " + f.path + (f" — {f.purpose}" if f.purpose else "")
-                                    for f in plan.files))
-            tp = _trace_payload(trace)
-            return {
-                "ok": True, "type": "folder_plan",
-                "response": guard_agentic_output(response, p),
-                "plan": pd, "folder_name": plan.folder_name, "session_id": safe_text(session_id, 120),
-                "trace_id": trace.trace_id, "trace": tp, "spans": tp["spans"],
-                "latency_ms": tp["latency_ms"],
-            }
-
-    def create_folder(self, prompt: str, folder_name: str = "", user_key: str = "shared",
-                      files: Any = None, folders: Any = None, existing_files: Any = None,
-                      session_id: str = "default", source: str = "unknown",
-                      llm_assist: bool = True) -> Dict[str, Any]:
-        """Generate a safe plan AND create real files in the VPS workspace."""
-        p = safe_text(prompt, 1200)
-        u = safe_text(user_key or "shared", 120)
-        with self.trace_collector.start_trace("agentic.folder.create", session_id=session_id,
-                                              query=p, meta={"source": safe_text(source, 60)}) as trace:
-            collector = current_collector()
-            plan = None
-            if files:
-                write_files = [{"path": f.get("path") or f.get("name"),
-                                "content": f.get("content", "")}
-                               for f in files if isinstance(f, dict)]
-                dirs = [str(d) for d in (folders or [])]
-                name = safe_text(folder_name, 120) or "project"
-            else:
-                with collector.span("folder:plan", kind="tool", input_summary=truncate(p, 200)) as sp:
-                    plan = generate_folder_plan(
-                        p, folder_name=safe_text(folder_name, 120), existing_files=existing_files,
-                        core_engine=self.core, llm_assist=llm_assist, user_key=u,
-                    )
-                    name = safe_text(folder_name, 120) or plan.folder_name
-                    write_files = plan_to_files(plan, name)
-                    dirs = list(plan.directories)
-                    sp.output_summary = f"{len(plan.files)} files"
-            with collector.span("workspace:create", kind="workspace",
-                                input_summary=truncate(name, 160)) as sp:
-                created = self.workspace.create_folder(u, name, files=write_files, folders=dirs)
-                sp.output_summary = f"{created['path']} ({len(created['files'])} files)"
-            tp = _trace_payload(trace)
-            response = (f"Created VPS folder '{created['path']}' with {len(created['files'])} files."
-                        + (f" Tree:\n" + "\n".join("- " + line for line in created["tree"][:25])
-                           if created["tree"] else ""))
-            return {
-                "ok": True, "type": "folder_created",
-                "response": guard_agentic_output(response, p),
-                "plan": dump_model(plan) if plan else None,
-                "folder": created,
-                "session_id": safe_text(session_id, 120),
+                "source": "inline", "session_id": safe_text(session_id, 120),
                 "trace_id": trace.trace_id, "trace": tp, "spans": tp["spans"],
                 "latency_ms": tp["latency_ms"],
             }

@@ -124,23 +124,11 @@ class ContextAssembler:
             candidate = [{"role": "user", "content": truncate(candidate[-1]["content"], budget * 4 - 80)}]
         return candidate
 
-    def _sections(self, rag_snippets=None, memory_items=None, folder_inventory=None,
+    def _sections(self, rag_snippets=None, memory_items=None,
                   tool_results=None, extra_context="", per_item: int = 280) -> Dict[str, str]:
         sections: Dict[str, str] = {}
         if extra_context:
             sections["Request context"] = truncate(extra_context, 900)
-        if folder_inventory:
-            if isinstance(folder_inventory, dict):
-                tree = folder_inventory.get("tree") or folder_inventory.get("summary") or ""
-                bits = [truncate(tree, 800)]
-                cats = folder_inventory.get("categories")
-                if isinstance(cats, dict) and cats:
-                    bits.append("categories: " + ", ".join(f"{k}={v}" for k, v in list(cats.items())[:8]))
-                text = "\n".join(b for b in bits if b)
-            else:
-                text = "\n".join(_format_items(folder_inventory, limit=8, per_item=200))
-            if text.strip():
-                sections["VPS folder inventory"] = text
         rag = _format_items(rag_snippets, limit=4, per_item=per_item)
         if rag:
             sections["Learned knowledge (RAG)"] = "\n".join(rag)
@@ -183,7 +171,7 @@ class ContextAssembler:
 
         sections = self._sections(
             rag_snippets=rag_snippets, memory_items=memory_items,
-            folder_inventory=folder_inventory, tool_results=tool_results,
+            tool_results=tool_results,
             extra_context=extra_context,
         )
         dynamic_parts = []

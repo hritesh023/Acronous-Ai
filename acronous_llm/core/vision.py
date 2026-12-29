@@ -33,7 +33,7 @@ class VisionEngine:
                 # Contabo VPS brain: in-docker http://ollama:11434/v1,
                 # direct http://ollama:11434/v1, tunnel https://brain.acronous.com/v1
                 base_url = os.getenv("ACRONOUS_LLM_API_URL", "http://ollama:11434/v1")
-                self._vision_model = os.getenv("ACRONOUS_VISION_MODEL", "qwen2.5vl:7b")
+                self._vision_model = os.getenv("ACRONOUS_VISION_MODEL", "qwen3-vl:2b-instruct")
             elif provider in ("openai", "groq", "together"):
                 base_url = os.getenv("ACRONOUS_LLM_API_URL", "https://api.openai.com/v1")
                 self._vision_model = os.getenv("ACRONOUS_VISION_MODEL", "gpt-4o-mini")
@@ -74,7 +74,7 @@ class VisionEngine:
         # CPU-safe pipeline: <=768px downscale + native /api/chat + medical gate
         try:
             from acronous_llm.core.vision_pipeline import analyze_vision
-            vp = analyze_vision(image, prompt=prompt)
+            vp = analyze_vision(image, prompt=prompt, mode="fast")
             if vp.get("ok"):
                 results = {"format": getattr(image, 'format', None), "size": image.size,
                            "mode": image.mode, **vp}

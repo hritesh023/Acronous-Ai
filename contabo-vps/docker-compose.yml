@@ -120,7 +120,7 @@ services:
       - ACRONOUS_MEMORY_MAX_ROWS=20000
       - DATA_DIR=/data/brain
       # ── Self-hosted agentic stack (VPS-only; no Cloudflare KV/Workers) ──
-      # Local SQLite memory/vectors/traces + bounded VPS folder workspace.
+      # Local SQLite memory/vectors/traces (no public folder storage).
       # Secrets (ACRONOUS_SYNC_SECRET, ACRONOUS_INTERNAL_SECRET,
       # ACRONOUS_MCP_API_KEY) come from .env / secrets — never inline here.
       - AGENTIC_ENABLED=true

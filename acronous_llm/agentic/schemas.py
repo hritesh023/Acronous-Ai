@@ -21,7 +21,6 @@ class ToolSpec(_Permissive):
     category: str = "general"
     self_hosted: bool = True
     enabled: bool = True
-    writes_vps: bool = False
 
 
 class ToolCall(_Permissive):
@@ -126,58 +125,6 @@ class FolderAnalysis(_Permissive):
     summary: str = ""
     generated_by: str = "deterministic"
     source: str = "inline"
-
-
-class FolderPlanRequest(_Permissive):
-    prompt: str = ""
-    folder_name: str = ""
-    user_key: str = "shared"
-    existing_files: List[Any] = Field(default_factory=list)
-    session_id: str = "default"
-    source: str = "unknown"
-    llm_assist: bool = True
-
-
-class FolderFileSpec(_Permissive):
-    path: str = ""
-    purpose: str = ""
-    kind: str = "text"
-    content_hint: str = ""
-    priority: str = "normal"
-    safe: bool = True
-
-
-class FolderPlan(_Permissive):
-    folder_name: str = ""
-    user_key: str = "shared"
-    prompt: str = ""
-    rationale: str = ""
-    files: List[FolderFileSpec] = Field(default_factory=list)
-    directories: List[str] = Field(default_factory=list)
-    risks: List[str] = Field(default_factory=list)
-    generated_by: str = "deterministic"
-
-
-class FolderCreateRequest(_Permissive):
-    prompt: str = ""
-    folder_name: str = ""
-    user_key: str = "shared"
-    files: List[Dict[str, Any]] = Field(default_factory=list)
-    folders: List[str] = Field(default_factory=list)
-    existing_files: List[Any] = Field(default_factory=list)
-    session_id: str = "default"
-    source: str = "unknown"
-    llm_assist: bool = True
-
-
-class FolderManifest(_Permissive):
-    folder_name: str = ""
-    user_key: str = "shared"
-    path: str = ""
-    created_at: str = ""
-    files: List[Dict[str, Any]] = Field(default_factory=list)
-    folders: List[str] = Field(default_factory=list)
-    tree: List[str] = Field(default_factory=list)
 
 
 class AgentTask(_Permissive):

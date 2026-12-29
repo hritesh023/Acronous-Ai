@@ -4,6 +4,7 @@ import '../providers/auth_provider.dart';
 import '../providers/chat_provider.dart';
 import '../models/message.dart';
 import '../models/suggestion.dart';
+import '../constants/app_constants.dart';
 
 import '../widgets/chat_input.dart';
 import '../widgets/chat_message.dart';
@@ -83,13 +84,10 @@ class _ChatPageState extends State<ChatPage> {
 
   @override
   Widget build(BuildContext context) {
-    final isDark = widget.chatProvider.themeMode == ThemeMode.dark ||
-        (widget.chatProvider.themeMode == ThemeMode.system &&
-            MediaQuery.of(context).platformBrightness == Brightness.dark);
-
-    return Theme(
-      data: isDark ? _buildDarkTheme() : _buildLightTheme(),
-      child: Scaffold(
+    // Theme is supplied once by AppTheme.light / AppTheme.dark in main.dart.
+    // No competing local ThemeData wrapper — every widget reads the same
+    // ColorScheme and typography scale.
+    return Scaffold(
         body: SafeArea(
           top: true,
           bottom: false,
@@ -135,49 +133,43 @@ class _ChatPageState extends State<ChatPage> {
           ],
         ),
       ),
-      ),
     );
   }
 
   Widget _buildTopBar(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     return Container(
-      padding: const EdgeInsets.only(
-        top: 8,
-        left: 12,
-        right: 12,
-        bottom: 8,
-      ),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       child: Row(
         children: [
           Material(
             color: Colors.transparent,
             child: InkWell(
               onTap: () => setState(() => _sidebarOpen = !_sidebarOpen),
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: BorderRadius.circular(12),
               child: SizedBox(
-                width: 34,
-                height: 34,
-                child: const Icon(Icons.menu,
-                    size: 18, color: Color(0xFFB0B0C8)),
+                width: 40,
+                height: 40,
+                child: Icon(Icons.menu_rounded, size: 21, color: cs.onSurfaceVariant),
               ),
             ),
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 4),
           const Spacer(),
           Material(
             color: Colors.transparent,
             child: InkWell(
               onTap: () => widget.chatProvider.toggleTheme(),
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: BorderRadius.circular(12),
               child: SizedBox(
-                width: 34,
-                height: 34,
+                width: 40,
+                height: 40,
                 child: Icon(
                   widget.chatProvider.themeMode == ThemeMode.dark
-                      ? Icons.light_mode
-                      : Icons.dark_mode,
-                  size: 18,
-                  color: const Color(0xFFB0B0C8),
+                      ? Icons.light_mode_outlined
+                      : Icons.dark_mode_outlined,
+                  size: 20,
+                  color: cs.onSurfaceVariant,
                 ),
               ),
             ),
@@ -188,103 +180,110 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   Widget _buildWelcomeScreen(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final titleColor =
-        isDark ? const Color(0xFFE8E8F0) : const Color(0xFF1E3A8A);
-    final subColor =
-        isDark ? const Color(0xFF707090) : const Color(0xFF1E40AF);
-    final cardColor =
-        isDark ? const Color(0xFF181830) : const Color(0xFFDBEAFE);
+    final cs = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
     return Center(
       child: SingleChildScrollView(
-        child: Padding(
-          padding: const EdgeInsets.only(bottom: 180),
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 720),
           child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
             mainAxisSize: MainAxisSize.min,
             children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(14),
-              child: Image.asset(
-                AppLogo.assetFor(context),
-                width: 52,
-                height: 52,
-                errorBuilder: (_, _, _) => Container(
-                  width: 52,
-                  height: 52,
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF7C3AED),
-                    borderRadius: BorderRadius.circular(14),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerLow,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: cs.outlineVariant),
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(12),
+                  child: Image.asset(
+                    AppLogo.assetFor(context),
+                    width: 44,
+                    height: 44,
+                    errorBuilder: (_, _, _) => Container(
+                      width: 44,
+                      height: 44,
+                      decoration: BoxDecoration(
+                        color: cs.primary,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
                   ),
                 ),
               ),
-            ),
-            const SizedBox(height: 20),
-            Text(
-              'How can I help you today?',
-              style: TextStyle(
-                fontSize: 20,
-                fontWeight: FontWeight.w700,
-                color: titleColor,
+              const SizedBox(height: 22),
+              Text(
+                AppStrings.welcomeTitle,
+                style: textTheme.headlineSmall?.copyWith(fontSize: 28),
+                textAlign: TextAlign.center,
               ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              'Ask me anything, I\'m here to assist',
-              style: TextStyle(
-                fontSize: 15,
-                color: subColor,
+              const SizedBox(height: 8),
+              Text(
+                AppStrings.welcomeSubtitle,
+                style: textTheme.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
+                textAlign: TextAlign.center,
               ),
-            ),
-            const SizedBox(height: 28),
-            if (_suggestions.isNotEmpty)
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                alignment: WrapAlignment.center,
-                children: _suggestions.map((s) {
-                  return Material(
-                    color: cardColor,
-                    borderRadius: BorderRadius.circular(14),
-                    child: InkWell(
-                      onTap: () => widget.chatProvider.handleSendMessage(
-                          s.query),
-                      borderRadius: BorderRadius.circular(14),
-                      child: Container(
-                        width: 200,
-                        padding: const EdgeInsets.all(14),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Icon(
-                              _iconFor(s.icon),
-                              size: 20,
-                              color: const Color(0xFF7C3AED),
+              const SizedBox(height: 32),
+              if (_suggestions.isNotEmpty)
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final crossCount = constraints.maxWidth >= 520 ? 2 : 1;
+                    return Wrap(
+                      spacing: 12,
+                      runSpacing: 12,
+                      alignment: WrapAlignment.center,
+                      children: _suggestions.map((s) {
+                        final cardWidth = crossCount == 2
+                            ? (constraints.maxWidth - 12) / 2
+                            : constraints.maxWidth;
+                        return SizedBox(
+                          width: cardWidth.clamp(0.0, 260.0),
+                          child: Material(
+                            color: cs.surfaceContainerLow,
+                            borderRadius: BorderRadius.circular(AppDimens.cardRadius),
+                            child: InkWell(
+                              onTap: () => widget.chatProvider.handleSendMessage(s.query),
+                              borderRadius: BorderRadius.circular(AppDimens.cardRadius),
+                              child: Container(
+                                padding: const EdgeInsets.all(16),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(AppDimens.cardRadius),
+                                  border: Border.all(color: cs.outlineVariant),
+                                ),
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Icon(_iconFor(s.icon), size: 20, color: cs.primary),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Text(s.title, style: textTheme.titleSmall),
+                                          const SizedBox(height: 4),
+                                          Text(s.desc, style: textTheme.bodySmall),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
                             ),
-                            const SizedBox(height: 6),
-                            Text(s.title,
-                                style: TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w600,
-                                    color: titleColor)),
-                            const SizedBox(height: 2),
-                            Text(s.desc,
-                                style: TextStyle(
-                                    fontSize: 11,
-                                    color: subColor)),
-                          ],
-                        ),
-                      ),
-                    ),
-                  );
-                }).toList(),
-              ),
-           ],
-         ),
-       ),
+                          ),
+                        );
+                      }).toList(),
+                    );
+                  },
+                ),
+            ],
+          ),
         ),
-     );
-   }
+      ),
+    );
+  }
 
     Widget _buildMessagesList(
        BuildContext context, List<ChatMessage> messages, ChatProvider chat) {
@@ -302,7 +301,7 @@ class _ChatPageState extends State<ChatPage> {
       return ListView.builder(
         key: const ValueKey('messages_list'),
         controller: _scrollController,
-        padding: const EdgeInsets.fromLTRB(16, 24, 16, 200),
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
         itemCount: messages.length + (showFallbackSlot ? 1 : 0),
         itemBuilder: (context, index) {
           if (showFallbackSlot && index == messages.length) {
@@ -317,8 +316,16 @@ class _ChatPageState extends State<ChatPage> {
               ),
             );
           }
+          String? promptHint;
+          for (var j = index - 1; j >= 0; j--) {
+            if (messages[j].role == 'user' && messages[j].content.trim().isNotEmpty) {
+              promptHint = messages[j].content.trim();
+              break;
+            }
+          }
           return ChatMessageWidget(
             message: messages[index],
+            promptHint: promptHint,
           );
         },
       );
@@ -333,84 +340,6 @@ class _ChatPageState extends State<ChatPage> {
         constraints: const BoxConstraints(maxWidth: 720),
         padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
         child: const ChatInput(key: ValueKey('chat_input')),
-      ),
-    );
-  }
-
-  ThemeData _buildDarkTheme() {
-    return ThemeData(
-      useMaterial3: true,
-      brightness: Brightness.dark,
-      scaffoldBackgroundColor: const Color(0xFF0F0F1A),
-      primaryColor: const Color(0xFF7C3AED),
-      colorScheme: const ColorScheme.dark(
-        primary: Color(0xFF7C3AED),
-        secondary: Color(0xFF8B5CF6),
-        surface: Color(0xFF16162A),
-        error: Color(0xFFEF4444),
-      ),
-      cardColor: const Color(0xFF181830),
-      dividerColor: const Color(0x14FFFFFF),
-      textTheme: const TextTheme(
-        bodyLarge: TextStyle(color: Color(0xFFE8E8F0)),
-        bodyMedium: TextStyle(color: Color(0xFFB0B0C8)),
-        bodySmall: TextStyle(color: Color(0xFF707090)),
-      ),
-      inputDecorationTheme: InputDecorationTheme(
-        filled: true,
-        fillColor: const Color(0xFF1C1C35),
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: const BorderSide(color: Color(0x1FFFFFFF)),
-        ),
-        enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: const BorderSide(color: Color(0x1FFFFFFF)),
-        ),
-        focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: const BorderSide(color: Color(0xFF7C3AED), width: 2),
-        ),
-        hintStyle: const TextStyle(color: Color(0xFF505070)),
-      ),
-    );
-  }
-
-  ThemeData _buildLightTheme() {
-    return ThemeData(
-      useMaterial3: true,
-      brightness: Brightness.light,
-      scaffoldBackgroundColor: const Color(0xFFF5F5FA),
-      primaryColor: const Color(0xFF7C3AED),
-      colorScheme: const ColorScheme.light(
-        primary: Color(0xFF7C3AED),
-        secondary: Color(0xFF6D28D9),
-        surface: Colors.white,
-        error: Color(0xFFEF4444),
-      ),
-      cardColor: Colors.white,
-      dividerColor: const Color(0x14000000),
-      textTheme: const TextTheme(
-        bodyLarge: TextStyle(color: Color(0xFF1A1A2A)),
-        bodyMedium: TextStyle(color: Color(0xFF4A4A60)),
-        bodySmall: TextStyle(color: Color(0xFF7A7A90)),
-      ),
-      inputDecorationTheme: InputDecorationTheme(
-        filled: true,
-        fillColor: Colors.white,
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: const BorderSide(color: Color(0x14000000)),
-        ),
-        enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: const BorderSide(color: Color(0x14000000)),
-        ),
-        focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: const BorderSide(color: Color(0xFF7C3AED), width: 2),
-        ),
-        hintStyle: const TextStyle(color: Color(0xFFA0A0B0)),
       ),
     );
   }

@@ -24,47 +24,11 @@ import '../widgets/video_preview.dart';
 
 class ChatMessageWidget extends StatelessWidget {
   final ChatMessage message;
+  /// The user's request that produced this reply, used to name downloads
+  /// after the intended edit/creation instead of a generic "acronous_image".
+  final String? promptHint;
 
-  const ChatMessageWidget({super.key, required this.message});
-
-  bool _hasCodeBlocks(String text) {
-    if (text.contains('```')) return true;
-    final inlineCode = RegExp(r'`[^`\n]+`');
-    if (inlineCode.hasMatch(text)) return true;
-    final codePatterns = [
-      RegExp(
-        r'(?:function|class|def |import |from |const |let |var |if\s*\()',
-        caseSensitive: false,
-      ),
-      RegExp(r'[{};]\s*$', multiLine: true),
-      RegExp(
-        r'^\s*(?:public|private|protected|static|void|int|string|bool|float|double|return)\s',
-        multiLine: true,
-        caseSensitive: false,
-      ),
-    ];
-    for (final p in codePatterns) {
-      if (p.hasMatch(text)) return true;
-    }
-    // Detect raw code without fences (e.g. starts with { or contains ; and =)
-    final lines = text.trim().split('\n');
-    if (lines.length >= 2) {
-      int codeLines = 0;
-      for (final line in lines) {
-        final l = line.trim();
-        if (l.isEmpty) continue;
-        if (l.endsWith(';') || l.endsWith(':') ||
-            l.startsWith('//') || l.startsWith('#') ||
-            (l.startsWith('{') && l.endsWith('}')) ||
-            l.contains('=>') || l.contains('===') ||
-            RegExp(r'[{}();=]').hasMatch(l)) {
-          codeLines++;
-        }
-      }
-      if (codeLines / lines.length > 0.5) return true;
-    }
-    return false;
-  }
+  const ChatMessageWidget({super.key, required this.message, this.promptHint});
 
   @override
   Widget build(BuildContext context) {
@@ -78,8 +42,8 @@ class ChatMessageWidget extends StatelessWidget {
 
   Widget _buildUserBubble(BuildContext context, ColorScheme cs, String time) {
     return Padding(
-      padding: EdgeInsets.only(
-        left: AppDimens.paddingXXL * 2,
+      padding: const EdgeInsets.only(
+        left: AppDimens.paddingXXL,
         right: AppDimens.paddingXL,
         top: AppDimens.paddingXS,
         bottom: AppDimens.paddingXS,
@@ -91,7 +55,7 @@ class ChatMessageWidget extends StatelessWidget {
             maxWidth:
                 (MediaQuery.of(context).size.width *
                         AppDimens.maxBubbleWidthRatio)
-                    .clamp(0, 650),
+                    .clamp(0, 680),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.end,
@@ -99,21 +63,15 @@ class ChatMessageWidget extends StatelessWidget {
               if (message.attachments.isNotEmpty)
                 _buildAttachmentPreviews(context, cs, true),
               Container(
-                padding: EdgeInsets.symmetric(
-                  horizontal: AppDimens.bubbleMinPaddingH,
-                  vertical: AppDimens.bubbleMinPaddingV,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 12,
                 ),
                 decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    colors: [cs.primary, cs.primary.withValues(alpha: 0.85)],
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                  ),
-                  borderRadius: BorderRadius.circular(AppDimens.bubbleRadius)
+                  color: cs.secondaryContainer.withValues(alpha: 0.55),
+                  borderRadius: BorderRadius.circular(20)
                       .copyWith(
-                        bottomRight: const Radius.circular(
-                          AppDimens.bubbleRadiusSmall,
-                        ),
+                        bottomRight: const Radius.circular(6),
                       ),
                 ),
                 child: Column(
@@ -123,9 +81,9 @@ class ChatMessageWidget extends StatelessWidget {
                       Text(
                         message.content,
                         style: TextStyle(
-                          color: cs.onPrimary,
-                          fontSize: AppDimens.fontSizeBody,
-                          height: 1.35,
+                          color: cs.onSecondaryContainer,
+                          fontSize: 15,
+                          height: 1.55,
                         ),
                       ),
                     SizedBox(height: AppDimens.paddingXS),
@@ -191,9 +149,9 @@ class ChatMessageWidget extends StatelessWidget {
 
    Widget _buildAIBubble(BuildContext context, ColorScheme cs, String time) {
     return Padding(
-      padding: EdgeInsets.only(
+      padding: const EdgeInsets.only(
         left: AppDimens.paddingXL,
-        right: AppDimens.paddingXXL * 2,
+        right: AppDimens.paddingXXL,
         top: AppDimens.paddingXS,
         bottom: AppDimens.paddingXS,
       ),
@@ -230,26 +188,23 @@ class ChatMessageWidget extends StatelessWidget {
                 maxWidth:
                     (MediaQuery.of(context).size.width *
                             AppDimens.maxBubbleWidthRatioAI)
-                        .clamp(0, 700),
+                        .clamp(0, 680),
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Container(
-                    padding: EdgeInsets.symmetric(
-                      horizontal: AppDimens.bubbleMinPaddingH,
-                      vertical: AppDimens.bubbleMinPaddingV,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 12,
                     ),
                     decoration: BoxDecoration(
-                      color: cs.surfaceContainerHighest.withValues(alpha: 0.2),
+                      color: cs.surfaceContainerLow,
                       borderRadius:
-                          BorderRadius.circular(
-                            AppDimens.bubbleRadius,
-                          ).copyWith(
-                            bottomLeft: const Radius.circular(
-                              AppDimens.bubbleRadiusSmall,
-                            ),
+                          BorderRadius.circular(20).copyWith(
+                            bottomLeft: const Radius.circular(6),
                           ),
+                      border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.7)),
                     ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -352,8 +307,6 @@ class ChatMessageWidget extends StatelessWidget {
                             ),
                           ),
                         ],
-                        if (_hasCodeBlocks(message.content))
-                          const SizedBox.shrink(),
                         SizedBox(width: AppDimens.gapSM),
                         Consumer<ChatProvider>(
                           builder: (context, chat, _) {
@@ -651,10 +604,25 @@ class ChatMessageWidget extends StatelessWidget {
     }
   }
 
+  String _intentImageName(Uint8List bytes) {
+    final source = (promptHint ?? message.content).trim().toLowerCase();
+    final words = source
+        .replaceAll(RegExp(r'[^a-z0-9\s]'), ' ')
+        .split(RegExp(r'\s+'))
+        .where((w) => w.isNotEmpty)
+        .take(5)
+        .join('_');
+    final stem = words.isEmpty ? 'image' : words;
+    final ext = bytes.length > 2 && bytes[0] == 0xFF && bytes[1] == 0xD8
+        ? 'jpg'
+        : 'png';
+    return '${stem}_${DateTime.now().millisecondsSinceEpoch}.$ext';
+  }
+
   void _downloadGeneratedImage(BuildContext context, String b64) {
     try {
       final bytes = base64Decode(b64);
-      final name = 'acronous_image_${DateTime.now().millisecondsSinceEpoch}.png';
+      final name = _intentImageName(bytes);
       if (kIsWeb) {
         downloadOnWeb(bytes, name);
       } else {
@@ -727,7 +695,10 @@ class ChatMessageWidget extends StatelessWidget {
       PageRouteBuilder(
         opaque: false,
         pageBuilder: (context, animation, secondaryAnimation) =>
-            ImageViewer(imageBytes: bytes),
+            ImageViewer(
+              imageBytes: bytes,
+              suggestedName: _intentImageName(bytes),
+            ),
         transitionsBuilder: (context, animation, secondaryAnimation, child) {
           return FadeTransition(opacity: animation, child: child);
         },
@@ -1299,16 +1270,17 @@ class _ActionIcon extends StatelessWidget {
     return Material(
       color: Colors.transparent,
       child: InkWell(
-        borderRadius: BorderRadius.circular(6),
+        borderRadius: BorderRadius.circular(10),
         onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.all(AppDimens.paddingXS),
+        child: SizedBox(
+          width: 34,
+          height: 34,
           child: Icon(
             icon,
-            size: size,
+            size: size + 2,
             color: active
                 ? (activeColor ?? cs.primary)
-                : cs.onSurfaceVariant.withValues(alpha: 0.45),
+                : cs.onSurfaceVariant.withValues(alpha: 0.75),
           ),
         ),
       ),

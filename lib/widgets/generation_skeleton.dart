@@ -1,7 +1,6 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
-import '../constants/app_constants.dart';
 
 enum GenerationKind { image, video, file, edit }
 
@@ -39,8 +38,8 @@ class _GenerationSkeletonState extends State<GenerationSkeleton>
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final base = cs.onSurfaceVariant.withValues(alpha: 0.10);
-    final highlight = cs.onSurfaceVariant.withValues(alpha: 0.045);
+    final base = cs.surfaceContainerHighest.withValues(alpha: 0.55);
+    final highlight = cs.primary.withValues(alpha: 0.16);
 
     return ConstrainedBox(
       constraints: const BoxConstraints(maxWidth: 340),
@@ -102,8 +101,8 @@ class _GenerationSkeletonState extends State<GenerationSkeleton>
                     widget.label,
                     key: ValueKey(widget.label),
                     style: TextStyle(
-                      fontSize: AppDimens.fontSizeSM,
-                      color: cs.onSurfaceVariant.withValues(alpha: 0.85),
+                      fontSize: 12,
+                      color: cs.onSurfaceVariant,
                       fontWeight: FontWeight.w500,
                     ),
                     maxLines: 1,

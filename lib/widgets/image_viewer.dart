@@ -7,7 +7,9 @@ import '../utils/web_download.dart';
 class ImageViewer extends StatefulWidget {
   final Uint8List imageBytes;
 
-  const ImageViewer({super.key, required this.imageBytes});
+  final String? suggestedName;
+
+  const ImageViewer({super.key, required this.imageBytes, this.suggestedName});
 
   @override
   State<ImageViewer> createState() => _ImageViewerState();
@@ -46,7 +48,8 @@ class _ImageViewerState extends State<ImageViewer>
   }
 
   void _downloadImage() {
-    final name = 'acronous_image_${DateTime.now().millisecondsSinceEpoch}.png';
+    final name = widget.suggestedName
+        ?? 'acronous_image_${DateTime.now().millisecondsSinceEpoch}.png';
     if (kIsWeb) {
       downloadOnWeb(widget.imageBytes, name);
     }

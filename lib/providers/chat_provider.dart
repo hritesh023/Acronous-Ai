@@ -7,7 +7,6 @@ import 'package:flutter/material.dart';
 import '../utils/web_geolocation.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
-import 'package:url_launcher/url_launcher.dart';
 import 'package:geolocator/geolocator.dart' as geo;
 import 'package:geocoding/geocoding.dart' as geocoding;
 import '../api/client.dart';
@@ -1243,26 +1242,6 @@ class ChatProvider extends ChangeNotifier {
           _processQueue();
           return;
         }
-        // VPS folder storage quota (507) is terminal — never retry a full disk.
-        if (e is ApiException && e.statusCode == 507) {
-          _finishGenerationProgress();
-          _currentConversation!.messages.add(
-            ChatMessage(
-              role: 'assistant',
-              content: ApiClient.paywallMessage(
-                e,
-                fallback:
-                    'VPS folder storage is full — download or delete an older folder to make room.',
-              ),
-            ),
-          );
-          _isTakingLong = false;
-          _isLoading = false;
-          _prefs.saveConversations(_conversations).catchError((_) {});
-          notifyListeners();
-          _processQueue();
-          return;
-        }
         // Remove any streaming placeholder that may have been added
         if (canStream && _currentConversation!.messages.isNotEmpty) {
           final lastMsg = _currentConversation!.messages.last;
@@ -2104,41 +2083,11 @@ class ChatProvider extends ChangeNotifier {
     } else if (userMsg.attachments.isNotEmpty &&
         userMsg.attachments.first.type == AttachmentType.folder) {
       final folderAtt = userMsg.attachments.first;
-      final isVps = FolderService.isVpsFolder(folderAtt);
-      final folderName = isVps
-          ? FolderService.vpsFolderName(folderAtt)
-          : folderAtt.name;
-      final wantsCreate = RegExp(
-        r'\b(create|make|build|generate|new folder|scaffold)\b',
-        caseSensitive: false,
-      ).hasMatch(text);
-      if (wantsCreate) {
-        final existing = isVps ? await _existingVpsFolderFiles(folderName) : <String>[];
-        final resp = await _api.createFolder(
-          prompt: text.trim().isEmpty
-              ? 'Create a folder named $folderName'
-              : text.trim(),
-          folderName: folderName,
-          existingFiles: existing,
-          sessionId: sessionId,
-        );
-        return {
-          'response': _formatFolderCreatedResponse(resp),
-          'image_data': '',
-          'type': (resp['type'] as String?) ?? 'folder_created',
-          'file_data': '',
-          'file_name': '',
-          'file_type': '',
-          'file_poster': '',
-        };
-      }
-      final files = isVps
-          ? <Map<String, dynamic>>[]
-          : await FolderService.collectFiles(folderAtt);
-      if (!isVps && files.isEmpty) {
+      final files = await FolderService.collectFiles(folderAtt);
+      if (files.isEmpty) {
         return {
           'response':
-              "I couldn't read any text or code files from that folder. Hidden, binary and oversized files are skipped — try a folder with readable text/code files.",
+              "I couldn't read any text or code files from that folder. Hidden, binary and oversized files are skipped ? try a folder with readable text/code files.",
           'image_data': '',
           'type': 'chat',
           'file_data': '',
@@ -2148,7 +2097,7 @@ class ChatProvider extends ChangeNotifier {
         };
       }
       final resp = await _api.analyzeFolder(
-        folderName: folderName,
+        folderName: folderAtt.name,
         files: files,
         message: text,
         sessionId: sessionId,
@@ -2685,7 +2634,7 @@ class ChatProvider extends ChangeNotifier {
     } catch (_) {}
   }
 
-  // ── Pro/Ultra VPS folder intelligence ─────────────────────────────────
+  // ── Pro/Ultra read-only local folder analysis ─────────────────────────
   static const Set<String> _folderPlans = {'ai_pro_monthly', 'ai_ultra_monthly'};
   static const String _folderPaywallMessage =
       'AI folder creation and analysis is included with Acronous AI Pro (₹999/mo) '
@@ -2722,8 +2671,8 @@ class ChatProvider extends ChangeNotifier {
     );
   }
 
-  /// Selects a local folder (read-only) whose text/code files are uploaded to
-  /// the Contabo VPS for analysis. Nothing is written to the device.
+  /// Selects a local folder (read-only) whose text/code files are sent inline
+  /// for analysis. Nothing is created or stored on the Contabo VPS.
   Future<void> pickFolder() async {
     if (!await isFolderIntelligenceAllowed()) {
       _showFolderPaywall();
@@ -2736,287 +2685,6 @@ class ChatProvider extends ChangeNotifier {
         notifyListeners();
       }
     } catch (_) {}
-  }
-
-  /// Opens a browser of folders that already exist on the user's VPS storage.
-  Future<void> pickVpsFolder() async {
-    if (!await isFolderIntelligenceAllowed()) {
-      _showFolderPaywall();
-      return;
-    }
-    final ctx = PaywallBus.navigator?.currentContext;
-    if (ctx == null) return;
-    try {
-      final resp = await _api.listVpsFolders();
-      if (!ctx.mounted) return;
-      await _showVpsFolderSheet(
-        ctx,
-        (resp['folders'] as List?) ?? const [],
-        resp['usage'],
-      );
-    } on ApiException catch (e) {
-      if (ApiClient.isPaywall(e)) PaywallBus.handle(e);
-    } catch (_) {}
-  }
-
-  Future<void> _showVpsFolderSheet(
-    BuildContext context,
-    List<dynamic> folders,
-    Object? usage,
-  ) async {
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      builder: (sheetCtx) => SafeArea(
-        child: ConstrainedBox(
-          constraints: BoxConstraints(
-            maxHeight: MediaQuery.of(sheetCtx).size.height * 0.75,
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 12,
-                ),
-                child: Row(
-                  children: [
-                    const Text('📁', style: TextStyle(fontSize: 18)),
-                    const SizedBox(width: 8),
-                    const Expanded(
-                      child: Text(
-                        'Folders on your Acronous VPS',
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                    if (usage is Map && usage.isNotEmpty)
-                      Text(
-                        '${usage['folders'] ?? 0} folders',
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                  ],
-                ),
-              ),
-              const Divider(height: 1),
-              Expanded(
-                child: folders.isEmpty
-                    ? const Padding(
-                        padding: EdgeInsets.all(24),
-                        child: Center(
-                          child: Text(
-                            'No VPS folders yet. Attach a folder and ask me to '
-                            'build a project on your Acronous VPS.',
-                            textAlign: TextAlign.center,
-                          ),
-                        ),
-                      )
-                    : ListView.builder(
-                        itemCount: folders.length,
-                        itemBuilder: (_, i) {
-                          final entry = folders[i];
-                          final map = entry is Map
-                              ? Map<String, dynamic>.from(entry)
-                              : <String, dynamic>{};
-                          final name = (map['name'] ??
-                                  map['folder_name'] ??
-                                  map['path'] ??
-                                  'folder')
-                              .toString();
-                          final filesRaw = map['files'];
-                          final fileCount = filesRaw is List
-                              ? filesRaw.length
-                              : map['file_count'];
-                          final created = map['created_at']?.toString() ?? '';
-                          final subtitle = [
-                            if (fileCount != null) '$fileCount files',
-                            if (created.isNotEmpty) created,
-                          ].join(' · ');
-                          return ListTile(
-                            leading: const Text('📁', style: TextStyle(fontSize: 18)),
-                            title: Text(name),
-                            subtitle: subtitle.isEmpty ? null : Text(subtitle),
-                            trailing: IconButton(
-                              icon: const Icon(Icons.download_rounded),
-                              tooltip: 'Download ZIP from VPS',
-                              onPressed: () => _downloadVpsZip(name),
-                            ),
-                            onTap: () => _showVpsFolderFiles(
-                              sheetCtx,
-                              context,
-                              name,
-                              filesRaw is List ? filesRaw : const [],
-                            ),
-                          );
-                        },
-                      ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Future<void> _showVpsFolderFiles(
-    BuildContext context,
-    BuildContext parentContext,
-    String folderName,
-    List<dynamic> files,
-  ) async {
-    await showModalBottomSheet<void>(
-      context: context,
-      builder: (fileCtx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              title: Text(folderName),
-              subtitle: const Text('Choose an action or a file to view'),
-              trailing: TextButton.icon(
-                onPressed: () {
-                  Navigator.pop(fileCtx);
-                  Navigator.pop(parentContext);
-                  _pendingAttachments.add(
-                    MessageAttachment(
-                      type: AttachmentType.folder,
-                      name: folderName,
-                      path: '${FolderService.vpsPrefix}$folderName',
-                    ),
-                  );
-                  notifyListeners();
-                },
-                icon: const Icon(Icons.attach_file_rounded),
-                label: const Text('Attach'),
-              ),
-            ),
-            const Divider(height: 1),
-            Flexible(
-              child: files.isEmpty
-                  ? const Padding(
-                      padding: EdgeInsets.all(20),
-                      child: Text('No file list returned for this folder.'),
-                    )
-                  : ListView.builder(
-                      shrinkWrap: true,
-                      itemCount: files.length,
-                      itemBuilder: (_, i) {
-                        final f = files[i];
-                        final rel = f is Map
-                            ? (f['path'] ?? f['name'] ?? '').toString()
-                            : f.toString();
-                        return ListTile(
-                          dense: true,
-                          leading: const Icon(Icons.insert_drive_file_outlined, size: 18),
-                          title: Text(rel, overflow: TextOverflow.ellipsis),
-                          onTap: () => _showVpsFileDialog(fileCtx, folderName, rel),
-                        );
-                      },
-                    ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Future<void> _showVpsFileDialog(
-    BuildContext context,
-    String folderName,
-    String path,
-  ) async {
-    try {
-      final resp = await _api.getVpsFolderFile(folderName, path);
-      if (!context.mounted) return;
-      final content =
-          (resp['content'] ?? resp['text'] ?? resp['response'] ?? '').toString();
-      await showDialog<void>(
-        context: context,
-        builder: (dialogCtx) => AlertDialog(
-          title: Text(path, overflow: TextOverflow.ellipsis),
-          content: SizedBox(
-            width: double.maxFinite,
-            child: SingleChildScrollView(
-              child: SelectableText(content.isEmpty ? '(empty file)' : content),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogCtx),
-              child: const Text('Close'),
-            ),
-          ],
-        ),
-      );
-    } on ApiException catch (e) {
-      if (ApiClient.isPaywall(e)) PaywallBus.handle(e);
-    } catch (_) {}
-  }
-
-  Future<void> _downloadVpsZip(String folderName) async {
-    try {
-      await launchUrl(
-        Uri.parse(_api.folderZipUrl(folderName)),
-        mode: LaunchMode.externalApplication,
-      );
-    } catch (_) {}
-  }
-
-  Future<List<String>> _existingVpsFolderFiles(String folderName) async {
-    try {
-      final resp = await _api.listVpsFolders();
-      final folders = (resp['folders'] as List?) ?? [];
-      for (final f in folders) {
-        if (f is! Map) continue;
-        final name = (f['name'] ?? f['folder_name'] ?? '').toString();
-        if (name != folderName) continue;
-        final files = f['files'];
-        if (files is! List) return [];
-        return files
-            .map((e) =>
-                e is Map ? (e['path'] ?? e['name'] ?? '').toString() : e.toString())
-            .where((s) => s.isNotEmpty)
-            .toList();
-      }
-    } catch (_) {}
-    return [];
-  }
-
-  String _formatFolderCreatedResponse(Map<String, dynamic> resp) {
-    final parts = <String>[];
-    final msg = (resp['response'] as String?)?.trim() ?? '';
-    if (msg.isNotEmpty) parts.add(msg);
-    final folder = resp['folder'];
-    if (folder is Map) {
-      final path = (folder['path'] ?? folder['name'] ?? '').toString();
-      if (path.isNotEmpty) parts.add('Created on your Acronous VPS at: $path');
-      final tree = folder['tree'];
-      if (tree is String && tree.trim().isNotEmpty) {
-        parts.add('```\n${tree.trim()}\n```');
-      } else if (folder['files'] is List) {
-        final list = (folder['files'] as List)
-            .map((e) =>
-                e is Map ? (e['path'] ?? e['name'] ?? '').toString() : e.toString())
-            .where((s) => s.isNotEmpty)
-            .toList();
-        if (list.isNotEmpty) {
-          parts.add('Files:\n${list.map((e) => '- $e').join('\n')}');
-        }
-      }
-      final createdAt = folder['created_at']?.toString() ?? '';
-      if (createdAt.isNotEmpty) parts.add('Created: $createdAt');
-    }
-    final usage = resp['usage'];
-    if (usage is Map && usage.isNotEmpty) {
-      parts.add(
-        'VPS folder storage: ${usage['folders'] ?? '?'} folders, '
-        '${usage['used_bytes'] ?? usage['bytes'] ?? '?'} bytes used',
-      );
-    }
-    return parts.join('\n\n');
   }
 
   String _formatFolderAnalysis(Map<String, dynamic> a) {

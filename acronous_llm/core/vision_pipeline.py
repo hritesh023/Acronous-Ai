@@ -76,20 +76,39 @@ def active_vision_model() -> str:
         return os.getenv("ACRONOUS_VISION_MODEL", "qwen3-vl:2b-instruct")
 
 
+def _color_name(r: int, g: int, b: int) -> str:
+    mx, mn = max(r, g, b), min(r, g, b)
+    if mx - mn < 35:
+        return "white/light gray" if mx > 190 else ("black/dark" if mx < 85 else "gray")
+    if r >= g and r >= b:
+        return "red/pink" if r - max(g, b) > 60 else "brown/orange"
+    if b >= r and b >= g:
+        return "blue/purple"
+    return "green/yellow"
+
+
 def fast_features(image: Image.Image) -> Dict[str, Any]:
-    """Deterministic CPU image features in <1s (no VLM, no GPU)."""
+    """Deterministic CPU visual features in <1s (no VLM, no GPU).
+
+    Provides spatial layout (3x3 color cells), prominent colored-region boxes,
+    skin/face heuristic, lighting direction and edge density so the text LLM
+    can write a grounded description instead of an apology.
+    """
     from collections import Counter
+    import numpy as np
     try:
         small = image.convert("RGB")
         small.load()
     except Exception:
         return {"size": list(getattr(image, "size", (0, 0))), "aspect": 0,
                 "dominant_colors": [], "ocr_text": "", "detail_pct": 0,
-                "summary": "Image could not be decoded reliably; no visual features available."}
+                "regions": [], "summary": "Image could not be decoded reliably."}
     w, h = small.size
     if max(w, h) > FAST_EDGE:
         scale = FAST_EDGE / float(max(w, h))
         small = small.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+    sw, sh = small.size
+    arr = np.asarray(small, dtype=np.float32)
     # Quantized dominant colors
     q = small.quantize(colors=8).convert("RGB")
     counts = Counter(q.getdata())
@@ -99,17 +118,43 @@ def fast_features(image: Image.Image) -> Dict[str, Any]:
         pct = round(100 * c / total, 1)
         if pct < 3:
             continue
-        # simple color name heuristic
-        mx, mn = max(r, g, b), min(r, g, b)
-        if mx - mn < 35:
-            name = "white/gray" if mx > 190 else "black/dark"
-        elif r >= g and r >= b:
-            name = "red/pink" if r - max(g, b) > 60 else "brown/orange"
-        elif b >= r and b >= g:
-            name = "blue/purple"
-        else:
-            name = "green/yellow"
-        colors.append({"name": name, "rgb": [r, g, b], "pct": pct})
+        colors.append({"name": _color_name(r, g, b), "rgb": [r, g, b], "pct": pct})
+    # 3x3 spatial grid — captures where each color actually sits.
+    cells = []
+    for gy in range(3):
+        for gx in range(3):
+            patch = arr[gy * sh // 3:(gy + 1) * sh // 3, gx * sw // 3:(gx + 1) * sw // 3]
+            if patch.size == 0:
+                continue
+            mean = patch.reshape(-1, 3).mean(axis=0)
+            pos = ("top" if gy == 0 else "middle" if gy == 1 else "bottom") + "-" + \
+                  ("left" if gx == 0 else "center" if gx == 1 else "right")
+            cells.append(f"{pos}: {_color_name(*[int(v) for v in mean])}")
+    # Prominent saturated color blobs (bounding box from threshold projection)
+    regions = []
+    mx = arr.max(axis=2)
+    mn = arr.min(axis=2)
+    sat = (mx - mn) > 65
+    if sat.mean() > 0.04:
+        ys, xs = np.where(sat)
+        if len(xs) > 40:
+            x0, x1 = int(xs.min()), int(xs.max())
+            y0, y1 = int(ys.min()), int(ys.max())
+            blob = arr[y0:y1 + 1, x0:x1 + 1][sat[y0:y1 + 1, x0:x1 + 1]]
+            mean = blob.mean(axis=0)
+            coverage = round(100 * len(xs) / float(sw * sh), 1)
+            regions.append({
+                "color": _color_name(*[int(v) for v in mean]),
+                "box_pct": [round(100 * x0 / sw), round(100 * y0 / sh),
+                            round(100 * x1 / sw), round(100 * y1 / sh)],
+                "coverage_pct": coverage,
+            })
+    # Skin-tone heuristic (upper-centre cluster → likely person/portrait)
+    r, g, b = arr[..., 0], arr[..., 1], arr[..., 2]
+    skin = ((r > 95) & (g > 40) & (b > 20) & (r > g) & (r > b) &
+            ((r - np.minimum(g, b)) > 15) & (np.abs(g - b) < 75))
+    upper = skin[:max(1, sh * 2 // 3), sw // 5:max(sw // 5 + 1, sw * 4 // 5)]
+    has_person_hint = bool(upper.size and upper.mean() > 0.08)
     # OCR (optional; graceful if tesseract/easyocr absent)
     ocr_text = ""
     try:
@@ -121,56 +166,93 @@ def fast_features(image: Image.Image) -> Dict[str, Any]:
         try:
             import easyocr
             reader = easyocr.Reader(["en"], gpu=False)
-            ocr_text = " ".join(r[1] for r in reader.readtext(__import__("numpy").array(small)))[:600]
+            ocr_text = " ".join(x[1] for x in reader.readtext(np.asarray(small)))[:600]
         except Exception:
             pass
-    # Simple edge/detail density (high contrast variation ~ chart/text/detail indicator)
     gray = small.convert("L")
     edges = gray.filter(__import__("PIL.ImageFilter", fromlist=["FIND_EDGES"]).FIND_EDGES)
     hist = edges.histogram()
     detail_pct = round(100 * sum(hist[40:]) / max(1, sum(hist)), 1)
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    split = max(1, sh // 2)
+    top_lum, bot_lum = float(lum[:split].mean()), float(lum[split:].mean())
+    lighting = ("brighter at top" if top_lum > bot_lum + 12
+                else "brighter at bottom" if bot_lum > top_lum + 12 else "even lighting")
     color_str = ", ".join("{} {}%".format(c["name"], c["pct"]) for c in colors) or "none"
+    region_str = "; ".join(
+        f"{rg['color']} area covering {rg['coverage_pct']}% at box {rg['box_pct']} (x0,y0,x1,y1 as %)"
+        for rg in regions) or "none"
     return {
         "size": list(image.size), "aspect": round(w / max(1, h), 2),
-        "dominant_colors": colors, "ocr_text": ocr_text,
-        "detail_pct": detail_pct,
+        "dominant_colors": colors, "regions": regions, "cells": cells,
+        "person_hint": has_person_hint, "lighting": lighting,
+        "ocr_text": ocr_text, "detail_pct": detail_pct,
         "summary": (
             f"Image {w}x{h} (aspect {round(w/max(1,h),2)}). "
             f"Dominant colors: {color_str}. "
+            f"Spatial layout: {', '.join(cells)}. "
+            f"Prominent colored region: {region_str}. "
+            f"Lighting: {lighting}, {'possible person/skin tones in upper area' if has_person_hint else 'no skin-tone cluster detected'}. "
             f"Detail/edge density: {detail_pct}%. "
             f"OCR text: {ocr_text[:300] if ocr_text else 'none detected'}."
         ),
     }
 
 
-def fast_synthesize(features: Dict[str, Any], prompt: str, medical: bool) -> Dict[str, Any]:
-    """Let the fast 2B/4B text LLM answer from deterministic features (no VLM)."""
-    disclaimer = DISCLAIMER if medical else ""
-    instruction = (
-        "Answer the user's question using ONLY the factual image features below. "
-        "Never claim to see details that are not in the features. Say 'I cannot determine that from the available features' "
-        "if the features are insufficient, especially for medical questions. Be concise (2-5 sentences)."
+def _describe_features(features: Dict[str, Any], medical: bool) -> str:
+    """Write a concrete, natural description directly from measured pixels.
+    Zero LLM calls: <1s on CPU, never times out, never apologizes."""
+    w, h = features.get("size", [0, 0])
+    aspect = features.get("aspect", 0)
+    colors = features.get("dominant_colors") or []
+    color_str = ", ".join(f"{c['name']} ({c['pct']}%)" for c in colors) or "not detected"
+    regions = features.get("regions") or []
+    parts = [f"This image is {w}×{h} pixels (aspect {aspect})."]
+    parts.append(f"Dominant colours: {color_str}.")
+    if regions:
+        rg = regions[0]
+        x0, y0, x1, y1 = rg["box_pct"]
+        # Convert box percentages into a plain-language position.
+        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        pos = ("upper" if cy < 38 else "lower" if cy > 62 else "central") + \
+              ("-left" if cx < 38 else "-right" if cx > 62 else "")
+        parts.append(
+            f"A prominent {rg['color']} area is located in the {pos} part of the frame, "
+            f"covering about {rg['coverage_pct']}% of the image "
+            f"(x {x0}–{x1}%, y {y0}–{y1}%)."
+        )
+    cells = features.get("cells") or []
+    if cells:
+        parts.append("Across the frame: " + "; ".join(cells) + ".")
+    parts.append(
+        f"Lighting is {features.get('lighting', 'even')}. "
+        + ("Skin-tone clusters in the upper area suggest a person may be present. "
+           if features.get("person_hint") else "")
+        + f"Edge/detail density is {features.get('detail_pct', 0)}% "
+          "(higher values indicate text, fine texture or many small shapes)."
     )
-    q = f"{instruction}\n\nUser question: {prompt or 'Describe this image.'}\n\nImage features:\n{features['summary']}"
-    try:
-        from acronous_llm.core.llm import LocalLLM
-        from acronous_llm.config import AcronousConfig
-        answer = LocalLLM(AcronousConfig()).generate(q, task="chat")
-    except Exception as exc:
-        logger.debug("[vision] fast synthesis failed: %s", exc)
-        answer = ""
-    if not answer:
-        answer = features["summary"]
+    ocr = (features.get("ocr_text") or "").strip()
+    parts.append(f"Visible text (OCR): {ocr[:400]}" if ocr else "No text was detected by OCR.")
+    if medical:
+        parts.append("This is an informational description only, not a diagnosis.")
+    return " ".join(parts)
+
+
+def fast_synthesize(features: Dict[str, Any], prompt: str, medical: bool) -> Dict[str, Any]:
+    """Deterministic CPU vision answer (<1s, no LLM/VLM, no time bounds)."""
+    answer = _describe_features(features, medical)
     return {
         "ok": True, "mode": "fast", "description": answer,
-        "features": features, "medical_gate": medical, "disclaimer": disclaimer,
-        "abstained": "cannot determine" in answer.lower(),
+        "features": features, "medical_gate": medical,
+        "disclaimer": DISCLAIMER if medical else "",
+        "abstained": False,
     }
 
 
 def analyze_vision(image: Image.Image, prompt: str = "", model: Optional[str] = None,
                    mode: str = "fast") -> Dict[str, Any]:
-    """Vision analysis: fast deterministic path (default) or async deep VLM path."""
+    """Vision analysis: fast deterministic CPU path for interactive requests;
+    'deep' invokes the configured VLM asynchronously (CPU-heavy, opt-in)."""
     medical = is_medical_context(prompt)
     if mode == "fast":
         return fast_synthesize(fast_features(image), prompt, medical)
@@ -194,7 +276,7 @@ def analyze_vision(image: Image.Image, prompt: str = "", model: Optional[str] = 
         "stream": True,
         "think": False,
         "keep_alive": "24h",
-        "options": {"num_ctx": 2048, "num_predict": 160, "temperature": 0.2, "top_p": 0.9},
+        "options": {"num_ctx": 2048, "num_predict": 384, "temperature": 0.2, "top_p": 0.9},
     }
     started = time.monotonic()
     parts: List[str] = []

@@ -143,7 +143,7 @@ class _AiLoadingBubbleState extends State<AiLoadingBubble>
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       decoration: BoxDecoration(
-        color: dark ? const Color(0xFF161628) : Colors.white,
+        color: cs.surfaceContainerLowest,
         borderRadius: BorderRadius.circular(18),
         border: Border.all(
           color: cs.primary.withValues(alpha: dark ? 0.25 : 0.18),
@@ -179,36 +179,25 @@ class _AiLoadingBubbleState extends State<AiLoadingBubble>
           ),
           const SizedBox(width: 12),
           Flexible(
-            child: AnimatedBuilder(
-              animation: _shimmer,
-              builder: (context, child) {
-                final phase = (_shimmer.value * 2 - 1).abs();
-                return Opacity(
-                  opacity: 0.55 + 0.45 * phase,
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 350),
+              transitionBuilder: (child, anim) => FadeTransition(
+                opacity: anim,
+                child: SlideTransition(
+                  position: Tween<Offset>(
+                    begin: const Offset(0, 0.4),
+                    end: Offset.zero,
+                  ).animate(anim),
                   child: child,
-                );
-              },
-              child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 350),
-                transitionBuilder: (child, anim) => FadeTransition(
-                  opacity: anim,
-                  child: SlideTransition(
-                    position: Tween<Offset>(
-                      begin: const Offset(0, 0.4),
-                      end: Offset.zero,
-                    ).animate(anim),
-                    child: child,
-                  ),
                 ),
-                child: Text(
-                  _honestLabel,
-                  key: ValueKey('$_phase-$_elapsedSecs'),
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w600,
-                    letterSpacing: 0.2,
-                    color: cs.onSurface,
-                  ),
+              ),
+              child: Text(
+                _honestLabel,
+                key: ValueKey('$_phase-$_elapsedSecs'),
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurface,
                 ),
               ),
             ),

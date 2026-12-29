@@ -784,7 +784,37 @@ def _garment_swap_intent(prompt):
     type (suit/blazer/formal/...). Such requests must be a real SD regeneration
     rather than a flat recolour — even if a colour word (e.g. 'black suit') is
     present in the prompt."""
-    return bool(_GARMENT_SWAP_WORDS.search((prompt or "").lower()))
+    p = (prompt or "").lower()
+    if _style_to_realistic_intent(p):
+        return False
+    return bool(_GARMENT_SWAP_WORDS.search(p))
+
+
+_STYLE_SOURCE_WORDS = re.compile(
+    r"\b(animated|animation|cartoon|anime|illustrat\w*|styliz\w*|stylis\w*|"
+    r"sketch|sketched|drawn|comic|3d\s+render|rendered|vector|cgi|fake|artificial)\b"
+)
+_REALISM_TARGET_WORDS = re.compile(
+    r"\b(realistic|real|photoreal\w*|photo|photograph|cloth|clothing|fabric|"
+    r"wool|cotton|linen|silk|denim|leather|material|texture|natural)\b"
+)
+
+
+def _style_to_realistic_intent(prompt: str) -> bool:
+    """Detect material/realism transfer on an existing stylized outfit
+    (e.g. 'change this animated suit to realistic cloth') as distinct from
+    replacing one garment type with another."""
+    p = (prompt or "").lower()
+    return bool(_STYLE_SOURCE_WORDS.search(p) and _REALISM_TARGET_WORDS.search(p))
+
+
+def _sd_aspect_dims(w: int, h: int, max_edge: int = 512) -> tuple:
+    """Aspect-preserving SD dimensions: multiples of 8, long edge <= max_edge.
+    Never squash a non-square crop into a square (that stretched garments)."""
+    w, h = max(8, int(w)), max(8, int(h))
+    scale = float(max_edge) / float(max(w, h))
+    dims = lambda v: max(64, min(max_edge, int(round(v / 8.0) * 8)))
+    return dims(w * scale), dims(h * scale)
 
 
 def _person_part_mask(image: Image.Image, part: str) -> Optional[Image.Image]:
@@ -1243,6 +1273,65 @@ def apply_fabric_texture(image: Image.Image, mask: Image.Image, desc: str) -> Im
     seam = _feather_channel(mask, radius=3)
     result = (base * (1 - seam[:, :, None]) + blend * seam[:, :, None])
     return Image.fromarray(result.astype(np.uint8))
+
+
+def _refine_cloth_mask(image: Image.Image, base_mask: Image.Image) -> Image.Image:
+    """Combine the geometric garment mask with the dedicated u2net_cloth_seg
+    model already loaded in the service, intersected with the person silhouette.
+    Keeps the original mask when cloth segmentation is not confident."""
+    try:
+        cloth = segment_clothing(image)
+        person = segment_person(image)
+        if cloth is None:
+            return base_mask
+        c = np.array(cloth.convert("L"), dtype=np.float32) / 255.0
+        if float(np.mean(c > 0.2)) < 0.002:
+            return base_mask
+        if person is not None:
+            c = c * (np.array(person.convert("L"), dtype=np.float32) / 255.0)
+        b = np.array(base_mask.convert("L"), dtype=np.float32) / 255.0
+        combined = np.clip(np.maximum(c * b, 0.55 * c + 0.45 * b) * 1.6, 0, 1)
+        return Image.fromarray((combined * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(2))
+    except Exception:
+        return base_mask
+
+
+def _realistic_cloth_transfer(image: Image.Image, mask: Image.Image, prompt: str) -> Image.Image:
+    """Turn an animated/stylized outfit into believable fabric WITHOUT changing
+    its shape, folds, pose, lighting or background (CPU-only, geometry-safe)."""
+    p = (prompt or "").lower()
+    if any(w in p for w in ("wool", "suit", "blazer", "tuxedo", "formal")):
+        material = "wool"
+    elif any(w in p for w in ("silk", "satin")):
+        material = "silk"
+    elif "denim" in p or "jean" in p:
+        material = "denim"
+    else:
+        material = "cotton"
+    textured = apply_fabric_texture(image, mask, material)
+    arr = np.asarray(textured.convert("RGB"), dtype=np.float32)
+    base = np.asarray(image.convert("RGB"), dtype=np.float32)
+    try:
+        import cv2
+        lab = cv2.cvtColor(arr.astype(np.uint8), cv2.COLOR_RGB2LAB)
+        l, a, b = cv2.split(lab)
+        l = cv2.createCLAHE(clipLimit=1.3, tileGridSize=(8, 8)).apply(l)
+        enhanced = cv2.cvtColor(cv2.merge((l, a, b)), cv2.COLOR_LAB2RGB).astype(np.float32)
+        arr = arr * 0.55 + enhanced * 0.45
+    except Exception:
+        pass
+    sharp = np.asarray(textured.filter(ImageFilter.UnsharpMask(radius=1.2, percent=85, threshold=2)), dtype=np.float32)
+    arr = arr * 0.65 + sharp * 0.35
+    m = np.array(mask.convert("L"), dtype=np.float32) / 255.0
+    outside = m <= 0.05
+    if outside.any() and outside.sum() > 100:
+        target_lum = float((0.299 * base[..., 0] + 0.587 * base[..., 1] + 0.114 * base[..., 2])[outside].mean())
+        patch_lum = float((0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]).mean()) + 1e-4
+        factor = max(0.94, min(1.06, (target_lum / patch_lum) ** 0.35))
+        arr = arr * factor
+    seam = _feather_channel(mask, radius=2)
+    out = base * (1.0 - seam[:, :, None]) + arr * seam[:, :, None]
+    return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
 
 
 def _feather_channel(mask_arr, radius=3):
@@ -1864,6 +1953,32 @@ def edit_image(image_bytes: bytes, prompt: str, precomputed_mask=None, edit_scop
                     raise
                 except Exception as e:
                     logging.warning(f"expression sd edit failed: {e}")
+        # ── Style/material transfer on an existing garment ──
+        # e.g. "change this animated suit to realistic cloth": keep the exact
+        # silhouette, folds, pose, lighting and background, and replace only the
+        # stylized material with believable woven fabric. Generative suit
+        # replacement here previously stretched the garment and invented a
+        # studio portrait that did not match the source image.
+        if cloth and _style_to_realistic_intent(prompt):
+            cloth_mask = _refine_cloth_mask(image, _garment_swap_mask(image))
+            skin_arr, _ny, _bb = _skin_protection_mask(image)
+            cloth_mask = Image.fromarray(np.minimum(
+                np.array(cloth_mask.convert("L")),
+                np.where(skin_arr > 80, 0, 255).astype(np.uint8),
+            ))
+            result = _realistic_cloth_transfer(image, cloth_mask, prompt)
+            edited_bytes = img_to_bytes(result)
+            mask_bytes = img_to_bytes(cloth_mask, "PNG")
+            return {
+                "edited": base64.b64encode(edited_bytes).decode(),
+                "mask": base64.b64encode(mask_bytes).decode(),
+                "strategy": "realistic_cloth_transfer",
+                "interpretation": info,
+                "width": result.width,
+                "height": result.height,
+                "changed": True,
+            }
+
         # ── Clothing colour change (explicit colour, NOT a different garment) ──
         # A different garment type (suit/blazer/formal/...) always falls through to
         # the real SD garment-swap branch below, even when a colour word is present.
@@ -1897,9 +2012,9 @@ def edit_image(image_bytes: bytes, prompt: str, precomputed_mask=None, edit_scop
         # The old flat-polygon suit painter destroyed faces and was removed:
         # if inpainting fails we decline honestly instead of spoiling the photo.
         if cloth and (target_color is None or _garment_swap_intent(prompt)):
-            swap_mask = _garment_swap_mask(image)
+            swap_mask = _refine_cloth_mask(image, _garment_swap_mask(image))
             try:
-                result = _inpaint_garment_swap(image, swap_mask, prompt, tgt)
+                result = _inpaint_garment_swap(image, swap_mask, prompt, tgt, context=image)
             except Exception as e:
                 logging.warning(f"garment inpaint failed: {e}")
                 result = None
@@ -2332,7 +2447,9 @@ async def _resolve_vision_edit(image, image_b64, prompt):
             m = mask_from_bbox(image, bbox)
             if m is not None:
                 arr = np.array(m)
-                cover = float(np.mean(arr > 30)) / 255.0
+                # np.mean(boolean) is already in 0..1 — dividing by 255 discarded
+                # every vision-localized bounding box.
+                cover = float(np.mean(arr > 30))
                 # Reject degenerate localizations (empty or ~whole image).
                 if 0.01 <= cover <= 0.95:
                     mask = m
@@ -2357,7 +2474,9 @@ def _resolve_vision_edit_sync(image, image_b64, prompt):
             m = mask_from_bbox(image, bbox)
             if m is not None:
                 arr = np.array(m)
-                cover = float(np.mean(arr > 30)) / 255.0
+                # np.mean(boolean) is already in 0..1 — dividing by 255 discarded
+                # every vision-localized bounding box.
+                cover = float(np.mean(arr > 30))
                 if 0.01 <= cover <= 0.95:
                     mask = m
                 else:
@@ -2599,6 +2718,7 @@ def _composite_subject_realistic(subject, bg):
 
     # ── 6. Film-grain match: transfer backdrop's local noise onto subject.
     grain_mask = np.clip((alpha_edge - 0.1) / 0.9, 0, 1)[:, :, None]
+    bg_blur = np.array(bg.filter(_IF.GaussianBlur(1.5)), dtype=np.float32)
     hi_bg = bg_arr - bg_blur
     out = np.where(grain_mask > 0, out + hi_bg * 0.30 * grain_mask, out)
     out = np.clip(out, 0, 255).astype(np.uint8)
@@ -4164,58 +4284,71 @@ def _load_sd_inpaint():
         return None
 
 
-def _build_inpaint_garment_prompt(prompt: str, tgt: str):
-    """Build a photorealistic inpainting prompt for a garment replacement."""
+def _describe_scene_context(image: Image.Image) -> str:
+    """Cheap deterministic lighting/palette cues from the source photo so the
+    generated garment blends into the real scene instead of a studio default."""
+    if image is None:
+        return ""
+    try:
+        small = image.convert("RGB").resize((64, 64), Image.LANCZOS)
+        arr = np.asarray(small, dtype=np.float32)
+        lum = 0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]
+        mean_lum = float(lum.mean())
+        light = ("bright daylight" if mean_lum > 165
+                 else "soft natural light" if mean_lum > 95 else "low-key lighting")
+        top, bottom = float(lum[:32].mean()), float(lum[32:].mean())
+        direction = ("light from above" if top > bottom + 12
+                     else "light from below" if bottom > top + 12 else "even lighting")
+        rgb = arr.reshape(-1, 3).mean(axis=0)
+        tone = ("warm" if rgb[0] > rgb[2] + 12
+                else "cool" if rgb[2] > rgb[0] + 12 else "neutral")
+        return f"{light}, {direction}, {tone} colour temperature"
+    except Exception:
+        return ""
+
+
+def _build_inpaint_garment_prompt(prompt: str, tgt: str, context: Image.Image = None):
+    """Build a context-grounded inpainting prompt for a garment replacement.
+    Never assumes the subject's gender, a default navy suit, or a studio portrait:
+    the generated fabric must continue the actual photo's pose, light and scene."""
     p = (prompt or "").lower()
     has_color = re.search(r"\b(black|charcoal|navy|dark|grey|gray|blue|brown|white|beige|cream|maroon|burgundy|green|olive|red)\b", p)
-    color = has_color.group(1) if has_color else ""
+    color = has_color.group(1) if has_color else "a colour matching the existing photo"
     if re.search(r"\b(tuxedo|tux)\b", p):
         garment = "tuxedo"
-        color = color or "black"
     elif re.search(r"\b(suit|blazer|formal|three[- ]piece|dinner\s+jacket)\b", p):
-        garment = "formal suit"
-        color = color or "navy blue"
+        garment = "tailored suit jacket"
     elif re.search(r"\b(dress|gown|frock)\b", p):
         garment = "dress"
-        color = color or "elegant"
     elif re.search(r"\b(shirt|t-shirt|tee|top|blouse)\b", p):
-        garment = "dress shirt"
-        color = color or "white"
+        garment = "shirt"
     elif re.search(r"\b(hoodie|sweater|jacket|coat)\b", p):
         garment = re.search(r"\b(hoodie|sweater|jacket|coat)\b", p).group(1)
-        color = color or "dark"
     elif re.search(r"\b(pants|trousers|jeans|shorts)\b", p):
         garment = "trousers"
-        color = color or "dark"
     else:
         garment = "outfit"
-        color = color or "tailored"
-    if garment == "formal suit":
-        pos = (
-            f"photograph of a man wearing a plain tailored {color} formal suit jacket, white collared dress shirt, "
-            "dark silk necktie, realistic wool fabric with natural folds, proper tailoring, soft natural "
-            "lighting, sharp focus, professional portrait, photorealistic, high detail, no pocket square"
-        )
-    elif garment == "tuxedo":
-        pos = (
-            f"photograph of a man wearing a tailored {color} tuxedo with satin lapels, crisp white dress shirt, "
-            "black bow tie, realistic fabric texture, soft natural lighting, sharp focus, professional portrait, "
-            "photorealistic, high detail"
-        )
-    else:
-        pos = (
-            f"photograph of a person wearing a {color} {garment}, realistic fabric texture, proper fit, "
-            "natural folds, soft natural lighting, sharp focus, photorealistic, high detail"
-        )
+    scene = _describe_scene_context(context)
+    scene_clause = f"{scene}, " if scene else ""
+    pos = (
+        f"seamless continuation of the original photograph: the same person, same pose, "
+        f"same body proportions and shoulder line, now wearing a {color} {garment}. "
+        "Realistic woven fabric with natural folds and stitching that follow the existing "
+        f"gesture, {scene_clause}exact original lighting direction, shadow softness, colour "
+        "temperature and background, sharp focus, photorealistic, high detail, "
+        "no necktie or dress shirt unless visible in the surrounding reference pixels"
+    )
     neg = (
-        "t-shirt, tee shirt, casual clothes, hoodie, sweater, deformed, disfigured, bad anatomy, "
-        "extra limbs, extra heads, cartoon, painting, illustration, sketch, blurry, low quality, "
-        "watermark, text, logo, double image, pocket square, white stripes, horizontal lines, glitch"
+        "different person, different pose, stretched or oversized suit, distorted proportions, "
+        "mismatched lighting, studio backdrop, white stripes, horizontal lines, cartoon, anime, "
+        "painting, illustration, sketch, 3d render, deformed, disfigured, extra limbs, extra heads, "
+        "blurry, low quality, watermark, text, logo, double image, glitch"
     )
     return pos, neg
 
 
-def _inpaint_garment_swap(image: Image.Image, mask: Image.Image, prompt: str, tgt: str) -> Optional[Image.Image]:
+def _inpaint_garment_swap(image: Image.Image, mask: Image.Image, prompt: str, tgt: str,
+                          context: Image.Image = None) -> Optional[Image.Image]:
     """Replace the masked garment with real local diffusion inpainting.
 
     Only the masked crop is regenerated; the face, neck, hair and background
@@ -4231,7 +4364,7 @@ def _inpaint_garment_swap(image: Image.Image, mask: Image.Image, prompt: str, tg
             return None
         w, h = image.size
         mx0, mx1, my0, my1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
-        pad = max(24, int(min(mx1 - mx0, my1 - my0) * 0.35))
+        pad = max(16, int(min(mx1 - mx0, my1 - my0) * 0.18))
         x0 = max(0, mx0 - pad)
         y0 = max(0, my0 - pad)
         x1 = min(w, mx1 + pad)
@@ -4240,12 +4373,13 @@ def _inpaint_garment_swap(image: Image.Image, mask: Image.Image, prompt: str, tg
             return None
         crop = image.crop((x0, y0, x1, y1)).convert("RGB")
         crop_mask = mask.crop((x0, y0, x1, y1)).convert("L")
-        S = int(os.environ.get("SD_INPAINT_SIZE", "384"))
-        crop_s = crop.resize((S, S), Image.LANCZOS)
+        max_edge = int(os.environ.get("SD_INPAINT_SIZE", "384"))
+        W, H = _sd_aspect_dims(crop.width, crop.height, max_edge)
+        crop_s = crop.resize((W, H), Image.LANCZOS)
         # Slightly expand the conditioning mask so old collar/shirt edges are
         # fully removed before blending the new garment in.
-        mask_s = crop_mask.resize((S, S), Image.NEAREST).filter(ImageFilter.MaxFilter(7)).filter(ImageFilter.GaussianBlur(1.5))
-        pos, neg = _build_inpaint_garment_prompt(prompt, tgt)
+        mask_s = crop_mask.resize((W, H), Image.NEAREST).filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.GaussianBlur(1.5))
+        pos, neg = _build_inpaint_garment_prompt(prompt, tgt, context or image)
         t_start = _time.time()
         with _SD_INPAINT_LOCK:
             pipe = _load_sd_inpaint()
@@ -4260,13 +4394,13 @@ def _inpaint_garment_swap(image: Image.Image, mask: Image.Image, prompt: str, tg
                 negative_prompt=neg,
                 image=crop_s,
                 mask_image=mask_s,
-                width=S,
-                height=S,
+                width=W,
+                height=H,
                 num_inference_steps=steps,
                 guidance_scale=guidance,
                 generator=_torch.Generator(device="cpu").manual_seed(seed),
             ).images[0].convert("RGB")
-        logging.info(f"[SD] garment inpaint done in {_time.time() - t_start:.1f}s ({steps} steps, {S}px)")
+        logging.info(f"[SD] garment inpaint done in {_time.time() - t_start:.1f}s ({steps} steps, {W}x{H})")
         gen_full = gen.resize((x1 - x0, y1 - y0), Image.LANCZOS)
         canvas = image.copy().convert("RGB")
         canvas.paste(gen_full, (x0, y0))
@@ -4359,7 +4493,8 @@ def edit_sd_img2img(init_image, prompt, style=None, strength=0.6, steps=2, size=
         # smeary, low-detail distortion (especially around the face/neck).
         # Lower clamp floor 0.30 (was 0.40) so callers can request gentler edits.
         s = max(0.30, min(0.75, float(strength)))
-        init = init_image.convert("RGB").resize((size, size))
+        W, H = _sd_aspect_dims(init_image.width, init_image.height, size)
+        init = init_image.convert("RGB").resize((W, H), Image.LANCZOS)
         out = pipe(
             p,
             image=init,
@@ -4477,7 +4612,9 @@ def _apply_masked_sd_edit(orig, mask, prompt, style=None, strength=0.38, match_o
             y1 = min(orig.height, int(ys.max()) + pad)
             bw, bh = x1 - x0, y1 - y0
             if bw >= 64 and bh >= 64:
-                crop = orig.crop((x0, y0, x1, y1)).resize((512, 512), Image.LANCZOS)
+                crop_orig = orig.crop((x0, y0, x1, y1))
+                W, H = _sd_aspect_dims(bw, bh, 512)
+                crop = crop_orig.resize((W, H), Image.LANCZOS)
                 sd = _patch_sd(crop, strength)
                 if sd is not None:
                     sd = sd.resize((bw, bh), Image.LANCZOS)
@@ -4680,9 +4817,11 @@ async def api_edit_diffusion(
         raise HTTPException(503, "Local diffusion model unavailable")
     data = await file.read()
     try:
-        # 512 (was 256): 256 destroyed facial identity by design (full-frame
-        # regen at tiny resolution). 512 + low strength keeps the person intact.
-        init = bytes_to_img(data).convert("RGB").resize((512, 512))
+        # Keep the original aspect ratio (a square resize stretched portraits);
+        # 512px long-edge cap + low strength preserves facial identity.
+        orig = bytes_to_img(data).convert("RGB")
+        W, H = _sd_aspect_dims(orig.width, orig.height, 512)
+        init = orig.resize((W, H), Image.LANCZOS)
     except Exception:
         raise HTTPException(400, "Invalid image")
     style = (style or "").strip() or None
@@ -4695,6 +4834,8 @@ async def api_edit_diffusion(
         raise HTTPException(500, f"Edit failed: {str(e)}")
     if out is None:
         raise HTTPException(500, "Edit failed")
+    if out.size != orig.size:
+        out = out.resize(orig.size, Image.LANCZOS)
     buf = io.BytesIO()
     out.save(buf, format="PNG", optimize=True)
     return {
