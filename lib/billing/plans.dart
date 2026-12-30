@@ -34,12 +34,12 @@ const List<AiPlan> acronousAiPlans = [
   AiPlan(id: 'ai_pro_monthly', label: 'Pro', priceInr: 999, tagline: 'Power users', features: [
     'Much higher limits', 'Premium models', 'Advanced agents',
     'Large documents', 'Automation + priority compute', 'API credits included',
-    'AI folder analysis & creation',
+    'On-device folder reading & creation',
   ]),
   AiPlan(id: 'ai_ultra_monthly', label: 'Ultra', priceInr: 2499, tagline: 'Heavy professional use', features: [
     'Very high allowance (never unlimited)', 'Highest models',
     'Long-running agents', 'API/automation credits', 'Priority infrastructure',
-    'AI folder analysis & creation',
+    'On-device folder reading & creation',
   ]),
 ];
 

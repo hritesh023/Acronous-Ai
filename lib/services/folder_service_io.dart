@@ -40,9 +40,6 @@ Future<List<Map<String, dynamic>>> platformCollectFiles(
   int maxFiles = 100,
   int maxTotalBytes = 1500000,
 }) async {
-  if (att.type == AttachmentType.folder && att.path.startsWith('vps://')) {
-    return [];
-  }
   final root = Directory(att.path);
   if (!await root.exists()) return [];
   final rootPath = root.absolute.path.replaceAll(r'\', '/');
@@ -81,6 +78,52 @@ Future<List<Map<String, dynamic>>> platformCollectFiles(
     }
   } catch (_) {}
   return out;
+}
+
+String _safeName(String raw) {
+  final s = raw.replaceAll(RegExp(r'[^A-Za-z0-9._-]+'), '-').replaceAll(RegExp(r'^-+|-+$'), '');
+  return s.isEmpty ? 'new_project' : s.substring(0, s.length > 60 ? 60 : s.length);
+}
+
+String _safeRel(String raw) {
+  final p = raw.replaceAll(r'\', '/').trim();
+  if (p.isEmpty || p.startsWith('/') || RegExp(r'^[A-Za-z]:').hasMatch(p)) return '';
+  final parts = p.split('/').where((s) => s.isNotEmpty && s != '.').toList();
+  if (parts.isEmpty || parts.any((s) => s == '..' || s.startsWith('.'))) return '';
+  return parts.map(_safeName).join('/');
+}
+
+/// Creates a real folder with generated files on the user's own device.
+Future<String> platformCreateLocalFolder(String prompt, Map<String, dynamic> plan) async {
+  try {
+    final parent = await FilePicker.platform.getDirectoryPath(
+      dialogTitle: 'Choose where to create the folder',
+    );
+    if (parent == null || parent.trim().isEmpty) return 'Folder creation cancelled.';
+    final baseName = _safeName((plan['folder_name'] ?? 'new_project').toString());
+    var target = Directory('${parent}${Platform.pathSeparator}$baseName');
+    var suffix = 1;
+    while (await target.exists()) {
+      target = Directory('${parent}${Platform.pathSeparator}${baseName}_$suffix');
+      suffix++;
+    }
+    final files = (plan['files'] as List?) ?? const <dynamic>[];
+    var written = 0;
+    for (final f in files) {
+      if (f is! Map) continue;
+      final rel = _safeRel((f['path'] ?? '').toString());
+      if (rel.isEmpty) continue;
+      final out = File('${target.path}${Platform.pathSeparator}${rel.replaceAll('/', Platform.pathSeparator)}');
+      if (!out.absolute.path.startsWith(target.absolute.path + Platform.pathSeparator)) continue;
+      await out.parent.create(recursive: true);
+      await out.writeAsString((f['content'] ?? '').toString());
+      written++;
+    }
+    final shortName = target.path.split(RegExp(r'[\\/]')).last;
+    return 'Created local folder "$shortName" with $written file${written == 1 ? '' : 's'} at ${target.path}';
+  } catch (e) {
+    return 'Could not create the folder on this device: $e';
+  }
 }
 
 bool _looksBinary(String text) {

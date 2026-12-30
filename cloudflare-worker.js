@@ -4577,12 +4577,10 @@ function catalogEntryForPlan(plan, env) {
 
 function publicCatalog(env) {
   const legacyPrice = Math.round(billingAmountPaise(env) / 100);
-  const folderFeatures = ['AI folder analysis (read-only text/code upload)'];
   return Object.entries(BILLING_CATALOG).map(([id, p]) => ({
     id, product: p.product, kind: p.kind, label: p.label,
     price_inr: p.amount_inr, currency: 'INR', days: p.days,
     credits: p.credits || 0, api_credits: p.api_credits || 0,
-    ...((id === 'ai_pro_monthly' || id === 'ai_ultra_monthly') ? { features: folderFeatures } : {}),
   })).concat([{ id: 'pro_monthly', product: 'acronous_ai', kind: 'subscription',
     label: 'Acronous Pro — Monthly (legacy)', price_inr: legacyPrice, currency: 'INR', days: 30 }]);
 }
@@ -4875,49 +4873,16 @@ function folderUserKey(quotaId) {
   return String(quotaId || 'anon').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 96) || 'anon';
 }
 
-async function folderIntelligenceAllowed(env, quotaId) {
-  if (!env || !quotaId || quotaId === 'anon' || env._restricted) return false;
-  // API-key callers pay per call with prepaid credits instead of a plan.
-  if (env._apiKeyId && quotaId.startsWith('u:')) {
-    try { return (await getApiCredits(env, quotaId)) > 0; } catch { return false; }
-  }
-  let plan = null;
-  try { plan = await activeAiPlan(env, quotaId); } catch {}
-  if (plan && AI_FOLDER_PLANS.has(plan)) return true;
-  // Legacy `pro:` flag unlocks folder intelligence ONLY when it records an
-  // actual Pro/Ultra AI plan (not the ₹299 pro_monthly alias or other products).
-  if (plan === 'pro_monthly') {
-    try {
-      const raw = env.USER_MEMORY ? await env.USER_MEMORY.get(`pro:${quotaId}`) : null;
-      const rec = raw ? JSON.parse(raw) : null;
-      if (rec && typeof rec.until === 'number' && rec.until > Date.now() &&
-          AI_FOLDER_PLANS.has(rec.plan)) return true;
-    } catch {}
-  }
-  try {
-    const sub = await getSubscription(env, 'acronous_ai', quotaId);
-    if (sub && AI_FOLDER_PLANS.has(sub.plan)) return true;
-  } catch {}
-  return false;
+// Local folder reading/analysis is free on every plan (on-device files,
+// analyzed in-memory; no VPS storage or quota is used).
+async function folderIntelligenceAllowed() {
+  return true;
 }
 
-async function requireAiFolderPlan(env, feature) {
-  const allowed = await folderIntelligenceAllowed(env, env._quotaId);
-  if (allowed) return null;
-  return jsonOk({
-    response: FOLDER_INTELLIGENCE_MESSAGE,
-    type: 'paywall',
-    error: 'quota_exceeded',
-    feature: feature || 'folder_intelligence',
-    product: 'acronous_ai',
-    plan_required: 'ai_pro_monthly',
-    plans: ['ai_pro_monthly', 'ai_ultra_monthly'],
-    upgrade_url: UPGRADE_URLS.acronous_ai,
-  }, 402);
+async function requireAiFolderPlan() {
+  return null;
 }
 
-// Internal headers let the VPS brain enforce the same Pro/Ultra entitlements
-// and user isolation even when Cloudflare is bypassed on the hot path.
 async function folderBrainHeaders(env) {
   let plan = '';
   try { plan = (await activeAiPlan(env, env._quotaId)) || ''; } catch {}

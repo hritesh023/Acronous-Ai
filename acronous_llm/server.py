@@ -1333,19 +1333,7 @@ async def vision(req: VisionRequest):
 
 # ── Self-hosted agentic endpoints (VPS-only; no Cloudflare dependency) ──
 def _folder_gate(request: Request, user_key: str, source: str = "") -> Optional[JSONResponse]:
-    """Enforce VPS-local Pro/Ultra folder intelligence entitlements."""
-    try:
-        from acronous_llm.agentic.entitlements import FolderPaywall
-        _get_agentic().entitlements.require_folder_intelligence(
-            user_key=user_key or "shared",
-            plan_header=request.headers.get("x-acronous-plan", ""),
-            internal_key=request.headers.get("x-acronous-internal-key", ""),
-            source=source or request.headers.get("x-acronous-source", ""),
-        )
-    except FolderPaywall as exc:
-        return JSONResponse(status_code=402, content=exc.payload)
-    except Exception as exc:
-        logger.debug("folder entitlement check unavailable: %s", exc)
+    """No plan gate: on-device folder reading/analysis is free for every plan."""
     return None
 
 

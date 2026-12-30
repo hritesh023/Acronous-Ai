@@ -37,7 +37,6 @@ class ChatProvider extends ChangeNotifier {
   bool _isConnecting = true;
 
   /// Session cache of the Pro/Ultra folder-intelligence entitlement.
-  bool? _folderIntelligenceAllowed;
 
   bool get isServerConnected => _isServerConnected;
   bool get serverCheckDone => _serverCheckDone;
@@ -2634,50 +2633,10 @@ class ChatProvider extends ChangeNotifier {
     } catch (_) {}
   }
 
-  // ── Pro/Ultra read-only local folder analysis ─────────────────────────
-  static const Set<String> _folderPlans = {'ai_pro_monthly', 'ai_ultra_monthly'};
-  static const String _folderPaywallMessage =
-      'AI folder creation and analysis is included with Acronous AI Pro (₹999/mo) '
-      'and Ultra (₹2499/mo). Upgrade at https://acronous.com/pricing.html#ai '
-      'to unlock folder intelligence.';
-
-  Future<bool> isFolderIntelligenceAllowed() async {
-    final cached = _folderIntelligenceAllowed;
-    if (cached != null) return cached;
-    try {
-      final status = await _api.getBillingStatus();
-      final plan = status['ai_plan'] as String?;
-      final fi = status['folder_intelligence'];
-      final allowed = (plan != null && _folderPlans.contains(plan)) ||
-          (fi is Map && fi['allowed'] == true);
-      _folderIntelligenceAllowed = allowed;
-      return allowed;
-    } catch (_) {
-      // When status is temporarily unreachable, let the server's 402 gate be
-      // authoritative (PaywallBus handles it) instead of blocking the user.
-      return true;
-    }
-  }
-
-  void _showFolderPaywall() {
-    PaywallBus.handle(
-      ApiException(402, _folderPaywallMessage, {
-        'type': 'paywall',
-        'error': 'quota_exceeded',
-        'feature': 'folder_intelligence',
-        'response': _folderPaywallMessage,
-        'upgrade_url': 'https://acronous.com/pricing.html#ai',
-      }),
-    );
-  }
-
+  // ── On-device folder reading & creation (all plans, including Free) ────
   /// Selects a local folder (read-only) whose text/code files are sent inline
   /// for analysis. Nothing is created or stored on the Contabo VPS.
   Future<void> pickFolder() async {
-    if (!await isFolderIntelligenceAllowed()) {
-      _showFolderPaywall();
-      return;
-    }
     try {
       final attachment = await FolderService.pickFolder();
       if (attachment != null) {
@@ -2686,6 +2645,11 @@ class ChatProvider extends ChangeNotifier {
       }
     } catch (_) {}
   }
+
+  /// Creates a real folder with starter files on the user's own device.
+  /// Free users get full on-device folder creation; no VPS storage is used.
+  Future<String> createLocalFolder(String prompt) =>
+      FolderService.createLocalFolder(prompt);
 
   String _formatFolderAnalysis(Map<String, dynamic> a) {
     final parts = <String>[];

@@ -170,7 +170,7 @@
 
 ## No Public VPS Folder Storage (removed)
 - **VPS folders no longer exist in any plan.** `acronous_llm/agentic/workspace.py`, `/v1/agentic/folder/{create,plan,list,file,zip}`, `/v1/folder/{create,list,file,zip}`, MCP `acronous.folder.create|list`, and all `ACRONOUS_FOLDER_*` storage quotas were removed. The Contabo VPS is a **private brain/automation layer, never public cloud storage**.
-- **Acronous AI plus menu**: Free users see only Gallery + Files. Pro/Ultra additionally see a read-only local **Folder** button; its text/code files are sent inline to `POST /v1/folder/analyze` and analyzed in-memory — nothing is created or stored on the VPS. Pro/Ultra enforcement uses `DATA_DIR/agentic/entitlements.db` (synced from billing webhooks via `X-Acronous-Sync-Secret`).
+- **Acronous AI plus menu (all plans, including Free)**: Gallery, Files, **Read Folder** (on-device local folder reading; text/code files sent inline to `POST /v1/folder/analyze`, no plan gate, no VPS storage) and **Create Folder** (deterministic starter project written directly to the user's own device via FilePicker on mobile/desktop, or a ZIP download on web). No VPS folder storage exists on any plan.
 - **VPS privacy**: Only Cloudflare Workers (`api.acronous.com`, `navigwiz-ai.acronous.com`) are public. Nginx binds `127.0.0.1:80/443`, brain publishes only on the Docker gateway `172.18.0.1:8000`, and ALL origin routes require `X-Acronous-Internal-Key == ACRONOUS_INTERNAL_SECRET` (nginx map + FastAPI middleware, fail-closed). Workers inject that secret automatically on every origin fetch; no direct VPS IP fallbacks remain in any worker or client.
 
 ## Vision & Image Editing (CPU-only)

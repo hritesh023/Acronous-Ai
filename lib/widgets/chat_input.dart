@@ -18,7 +18,6 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
   bool _isComposing = false;
   bool _showExtras = false;
   bool _isSyncingVoice = false;
-  bool _folderAllowed = false;
   String _lastSyncedVoiceText = '';
   bool _disposed = false;
 
@@ -27,19 +26,10 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _focusNode.addListener(_onFocusChanged);
-    _refreshFolderEntitlement();
   }
 
   void _onFocusChanged() {
     if (mounted) setState(() {});
-  }
-
-  Future<void> _refreshFolderEntitlement() async {
-    final chat = context.read<ChatProvider>();
-    final allowed = await chat.isFolderIntelligenceAllowed();
-    if (!_disposed && mounted && allowed != _folderAllowed) {
-      setState(() => _folderAllowed = allowed);
-    }
   }
 
   @override
@@ -159,10 +149,7 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
                     icon: _showExtras ? Icons.close_rounded : Icons.add_rounded,
                     color: _showExtras ? cs.primary : cs.onSurfaceVariant,
                     tooltip: _showExtras ? 'Close attachments' : 'Attach',
-                    onTap: () async {
-                      if (!_showExtras) await _refreshFolderEntitlement();
-                      if (mounted) setState(() => _showExtras = !_showExtras);
-                    },
+                    onTap: () => setState(() => _showExtras = !_showExtras),
                   ),
                   const SizedBox(width: AppDimens.gapXS),
                   Expanded(
@@ -370,9 +357,9 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
     );
   }
 
-  /// Attachments available in the plus menu.
-  /// Local folder analysis is a paid-only capability; VPS folders are removed
-  /// entirely (the Contabo VPS is a private brain, never public storage).
+  /// Attachments available in the plus menu — free for every plan.
+  /// Folder reading and folder creation happen on the user's own device;
+  /// VPS folder storage is removed entirely.
   Widget _buildExtrasRow(ChatProvider chat, ColorScheme cs) {
     return Container(
       padding: const EdgeInsets.only(bottom: 10),
@@ -393,14 +380,36 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
             color: cs.tertiary,
             onTap: () => chat.pickFile(),
           ),
-          if (_folderAllowed)
-            _ExtrasButton(
-              icon: Icons.folder_open_outlined,
-              label: 'Folder',
-              color: cs.secondary,
-              tooltip: 'Attach local folder (Pro / Ultra)',
-              onTap: () => chat.pickFolder(),
-            ),
+          _ExtrasButton(
+            icon: Icons.folder_open_outlined,
+            label: 'Read Folder',
+            color: cs.secondary,
+            tooltip: 'Read a local folder on your device (Free)',
+            onTap: () => chat.pickFolder(),
+          ),
+          _ExtrasButton(
+            icon: Icons.create_new_folder_outlined,
+            label: 'Create Folder',
+            color: cs.primary,
+            tooltip: 'Create a folder on your device from your message (Free)',
+            onTap: () async {
+              final prompt = _controller.text.trim();
+              if (prompt.isEmpty) {
+                if (!mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('Type what you want to create, then tap Create Folder.'),
+                  ),
+                );
+                return;
+              }
+              final status = await chat.createLocalFolder(prompt);
+              if (!mounted || status.isEmpty) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text(status)),
+              );
+            },
+          ),
         ],
       ),
     );
