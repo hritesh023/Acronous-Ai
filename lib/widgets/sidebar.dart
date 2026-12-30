@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import '../providers/auth_provider.dart';
 import '../providers/chat_provider.dart';
 import '../models/message.dart';
-import '../models/suggestion.dart';
 import '../constants/app_constants.dart';
 import '../api/client.dart' show ApiClient;
 import 'app_logo.dart';
@@ -10,14 +9,12 @@ import 'app_logo.dart';
 class SidebarWidget extends StatefulWidget {
   final ChatProvider chatProvider;
   final AuthProvider authProvider;
-  final List<Suggestion> topics;
   final VoidCallback onClose;
 
   const SidebarWidget({
     super.key,
     required this.chatProvider,
     required this.authProvider,
-    required this.topics,
     required this.onClose,
   });
 

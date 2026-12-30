@@ -3,7 +3,6 @@ import 'package:provider/provider.dart';
 import '../providers/auth_provider.dart';
 import '../providers/chat_provider.dart';
 import '../models/message.dart';
-import '../models/suggestion.dart';
 import '../constants/app_constants.dart';
 
 import '../widgets/chat_input.dart';
@@ -30,12 +29,10 @@ class ChatPage extends StatefulWidget {
 class _ChatPageState extends State<ChatPage> {
   bool _sidebarOpen = false;
   final _scrollController = ScrollController();
-  List<Suggestion> _suggestions = [];
 
   @override
   void initState() {
     super.initState();
-    _loadConfig();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       widget.chatProvider.loadTheme();
       if (widget.authProvider.status == AuthStatus.authenticated) {
@@ -59,27 +56,6 @@ class _ChatPageState extends State<ChatPage> {
         (route) => false,
       );
     }
-  }
-
-  Future<void> _loadConfig() async {
-    _setDefaultSuggestions();
-    try {
-      final config = await widget.chatProvider.apiClient.getConfig();
-      final list = config['suggestions'] as List? ?? [];
-      if (list.isNotEmpty) {
-        setState(() => _suggestions = list.map((e) => Suggestion.fromJson(e as Map<String, dynamic>)).toList());
-      }
-    } catch (_) {}
-  }
-
-  void _setDefaultSuggestions() {
-    if (_suggestions.isNotEmpty) return;
-    setState(() => _suggestions = [
-      Suggestion(icon: 'book', title: 'Learn Something', desc: 'Tell me a fun fact', query: 'Tell me an interesting fun fact about anything'),
-      Suggestion(icon: 'code', title: 'Write Recipe', desc: 'Give me a cookie recipe', query: 'Write a simple recipe for chocolate chip cookies'),
-      Suggestion(icon: 'image', title: 'Generate Art', desc: 'Draw a landscape', query: 'Draw a serene mountain landscape at sunset'),
-      Suggestion(icon: 'search', title: 'Plan a Trip', desc: 'Plan a weekend trip', query: 'Suggest a simple weekend trip itinerary for a family of 4'),
-    ]);
   }
 
   @override
@@ -126,7 +102,6 @@ class _ChatPageState extends State<ChatPage> {
                 child: SidebarWidget(
                   chatProvider: widget.chatProvider,
                   authProvider: widget.authProvider,
-                  topics: _suggestions,
                   onClose: () => setState(() => _sidebarOpen = false),
                 ),
               ),
@@ -227,57 +202,6 @@ class _ChatPageState extends State<ChatPage> {
                 textAlign: TextAlign.center,
               ),
               const SizedBox(height: 32),
-              if (_suggestions.isNotEmpty)
-                LayoutBuilder(
-                  builder: (context, constraints) {
-                    final crossCount = constraints.maxWidth >= 520 ? 2 : 1;
-                    return Wrap(
-                      spacing: 12,
-                      runSpacing: 12,
-                      alignment: WrapAlignment.center,
-                      children: _suggestions.map((s) {
-                        final cardWidth = crossCount == 2
-                            ? (constraints.maxWidth - 12) / 2
-                            : constraints.maxWidth;
-                        return SizedBox(
-                          width: cardWidth.clamp(0.0, 260.0),
-                          child: Material(
-                            color: cs.surfaceContainerLow,
-                            borderRadius: BorderRadius.circular(AppDimens.cardRadius),
-                            child: InkWell(
-                              onTap: () => widget.chatProvider.handleSendMessage(s.query),
-                              borderRadius: BorderRadius.circular(AppDimens.cardRadius),
-                              child: Container(
-                                padding: const EdgeInsets.all(16),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(AppDimens.cardRadius),
-                                  border: Border.all(color: cs.outlineVariant),
-                                ),
-                                child: Row(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Icon(_iconFor(s.icon), size: 20, color: cs.primary),
-                                    const SizedBox(width: 12),
-                                    Expanded(
-                                      child: Column(
-                                        crossAxisAlignment: CrossAxisAlignment.start,
-                                        children: [
-                                          Text(s.title, style: textTheme.titleSmall),
-                                          const SizedBox(height: 4),
-                                          Text(s.desc, style: textTheme.bodySmall),
-                                        ],
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        );
-                      }).toList(),
-                    );
-                  },
-                ),
             ],
           ),
         ),
@@ -342,19 +266,6 @@ class _ChatPageState extends State<ChatPage> {
         child: const ChatInput(key: ValueKey('chat_input')),
       ),
     );
-  }
-
-  IconData _iconFor(String icon) {
-    switch (icon) {
-      case 'book':
-        return Icons.book;
-      case 'code':
-        return Icons.code;
-      case 'image':
-        return Icons.image;
-      default:
-        return Icons.search;
-    }
   }
 }
 

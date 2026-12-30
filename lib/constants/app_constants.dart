@@ -129,13 +129,6 @@ class AppStrings {
   static const String attachPrompt = 'Attach a prompt';
   static const String attachPromptSub = 'Add image to chat and type a message';
   static const String analyzeImageSub = 'Send image for immediate analysis';
-
-  static List<String> welcomeSuggestions = const [
-    'What can you help me with?',
-    'Write a poem about AI',
-    'Explain machine learning simply',
-    'Help me debug my code',
-  ];
 }
 
 class AppPrefKeys {

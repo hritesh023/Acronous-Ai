@@ -4749,16 +4749,24 @@ async def api_generate_image(
         h = max(256, min(1536, int(height)))
         style = (style or "").strip() or None
         img = None
-        # Primary: latest open-source model (Z-Image Turbo, Apache 2.0) running
-        # locally on the VPS CPU via stable-diffusion.cpp. Falls through to the
-        # existing SD-Turbo / procedural engine if model weights aren't ready.
-        if AI_MODEL is not None:
+        # CPU-interactive fast path first: SD-Turbo is a 1-step distilled model
+        # (typically 10-25s on CPU), whereas Z-Image Turbo 6B can take 200s+.
+        # Set IMAGE_AI_FAST_FIRST=false to prefer Z-Image Turbo instead.
+        fast_first = os.getenv("IMAGE_AI_FAST_FIRST", "true").lower() != "false"
+        if fast_first and HAS_DIFFUSERS:
+            try:
+                img = await _asyncio.to_thread(generate_sd_image, prompt, style, 1, 256)
+            except Exception as e:
+                logging.error(f"generate-image SD error: {e}")
+                img = None
+        # Latest open-source model (Z-Image Turbo, Apache 2.0) via sd-cli.
+        if img is None and AI_MODEL is not None:
             try:
                 img = await _asyncio.to_thread(AI_MODEL.generate, prompt, w, h)
             except Exception as e:
                 logging.error(f"generate-image open model error: {e}")
                 img = None
-        if img is None and HAS_DIFFUSERS:
+        if img is None and HAS_DIFFUSERS and not fast_first:
             try:
                 img = await _asyncio.to_thread(generate_sd_image, prompt, style, 1, 256)
             except Exception as e:

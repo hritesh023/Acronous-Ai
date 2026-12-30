@@ -210,14 +210,14 @@ const OLLAMA_GUARDRAILS = {
 //
 // Budgets are sized to fit the pinned 2048-token window with room to answer.
 const PROMPT_BUDGET = {
-  simple: 1200,   // ~300 tokens — casual/factual questions (more room for web context)
-  normal: 1800,   // ~450 tokens — everything else
-  perTurn: 500,
-  maxTurns: 5,
+  simple: 2200,   // ~550 tokens — room for history + web context
+  normal: 3200,   // ~800 tokens — full conversational context on pinned 4096 ctx
+  perTurn: 700,
+  maxTurns: 8,
 };
 // Web snippets are trimmed hard: every extra 1000 chars is ~4s of prefill and
 // the model only needs the top passages to answer correctly.
-const WEB_CHARS = 900;
+const WEB_CHARS = 1400;
 
 // Trim a message array newest-first to fit a char budget while always
 // keeping the system prompt (it is the KV-cache prefix and must stay whole).
@@ -1644,8 +1644,9 @@ function fixCodeBlockPlacement(text) {
   function isCodeLine(line) {
     const trimmed = line.trim();
     if (!trimmed) return false;
-    const codeTokens = (trimmed.match(/[{}();=+\-*/<>!&|^~[\]@#:]/g) || []).length;
-    if (codeTokens >= 2) return true;
+    const codeTokens = (trimmed.match(/[{}();=]/g) || []).length;
+    if (codeTokens >= 3) return true;
+    if (codeTokens >= 2 && /\b(?:def|class|function|const|let|var|return|import|from|public|private|static|void|int|float|String|print|SELECT|echo)\b|[{};]=/.test(trimmed)) return true;
     if (/^(?:#include|#define|#ifdef|#ifndef|#endif|#pragma|import |from |export |const |let |var |function |class |def |public |private |protected |static |void |int |float |double |char |string |bool |return |if |else|for |while |switch |case |try |catch |elif |except |finally |with |as |yield |async |await |print|self\.|this\.|super\()/.test(trimmed)) return true;
     if (/^(?:\s*(?:\/\/|#|\/\*|\*\/|\*|<!--))/.test(trimmed)) return true;
     if (/^\s*\}[\s;]*$/.test(trimmed) || /^\s*\{[\s]*$/.test(trimmed)) return true;
@@ -1832,7 +1833,13 @@ function fixDanglingPunctuation(text) {
       if (t[i] === o) { depth++; lastOpen = i; }
       else if (t[i] === c && depth > 0) depth--;
     }
-    if (depth > 0 && lastOpen >= 0) t = t.slice(0, lastOpen).trimEnd();
+    if (depth > 0 && lastOpen >= 0) {
+      if (t.length - lastOpen <= 120) t = t.slice(0, lastOpen).trimEnd();
+      else {
+        const closer = o === '(' ? ')' : o === '[' ? ']' : '}';
+        t = t.trimEnd() + closer;
+      }
+    }
   }
   t = t.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
   if (t && !/[.!?\u2026"')\}\]:\u0000]$/.test(t)) t += '.';
@@ -1905,11 +1912,12 @@ function cleanResponse(text, userMessage = '') {
   // Fix malformed lang tags and normalize code block structure
   clean = reformatCodeBlocks(clean);
 
-  // Ensure code blocks don't start at end of paragraph text
-  clean = fixCodeBlockPlacement(clean);
-
-  // Re-format any code blocks that fixCodeBlockPlacement just wrapped in fences
-  clean = reformatCodeBlocks(clean);
+  // Only re-place/wrap code for genuine code requests — ordinary prose with
+  // parentheses or colons must never be put into a fenced "code" block.
+  if (isCodeQuery(userMessage) || clean.includes('```')) {
+    clean = fixCodeBlockPlacement(clean);
+    clean = reformatCodeBlocks(clean);
+  }
 
   // FINAL SAFETY NET: backend/identity leak protection.
   // Code blocks are PROTECTED — only prose is scanned, so legitimate code
@@ -4030,8 +4038,8 @@ async function generateImageForChat(message, env) {
   // by default; falls back to the procedural engine inside the service).
   const params = new URLSearchParams();
   params.set('prompt', visualPrompt);
-  params.set('width', '1024');
-  params.set('height', '1024');
+  params.set('width', '512');
+  params.set('height', '512');
   if (styleHint) params.set('style', styleHint);
   try {
     const resp = await fetch(`${serviceUrl}/generate-image`, {
@@ -5481,9 +5489,9 @@ function hasCodeOutsideFences(text) {
   const hasFences = text.includes('```');
   // Check if the entire response looks like raw code without fences
   const singleLine = text.replace(/\n/g, ' ').replace(/\s+/g, ' ').trim();
-  if (singleLine.length > 60 && /[{}();]/.test(singleLine)) {
-    const bracePairs = (singleLine.match(/[{}]/g) || []).length;
-    if (bracePairs >= 2 && !hasFences) return true;
+  if (singleLine.length > 60 && /[{}();=]/.test(singleLine)) {
+    const codeMarkers = (singleLine.match(/[{};=]/g) || []).length;
+    if (codeMarkers >= 2 && /\b(?:def|class|function|const|let|var|return|import|public|void|print)\b/.test(singleLine) && !hasFences) return true;
   }
   // Check for long lines with code tokens — likely compressed code
   if (!hasFences) {
@@ -5509,8 +5517,8 @@ function hasCodeOutsideFences(text) {
     if (inCodeBlock) { consecutiveCodeLines = 0; continue; }
     if (!trimmed) { continue; }
     totalNonEmpty++;
-    const codeTokens = (trimmed.match(/[{}();=+\-*/<>!&|^~[\]@#:]/g) || []).length;
-    const isCode = codeTokens >= 2
+    const codeTokens = (trimmed.match(/[{}();=]/g) || []).length;
+    const isCode = codeTokens >= 3 || (codeTokens >= 2 && /\b(?:def|class|function|const|let|var|return|import|from|public|private|static|void|int|float|String|print|SELECT|echo)\b|[{};]=/.test(trimmed))
       || /^(?:#include|#define|#ifdef|#ifndef|#endif|#pragma|import |from |export |const |let |var |function |class |def |public |private |protected |static |void |int |float |double |char |string |bool |return |if |else|for |while |switch |case |try |catch |elif |except |finally |with |as |yield |async |await |print|self\.|this\.|super\()/.test(trimmed)
       || /^\s*(?:\/\/|#|\/\*|\*\/|\*|<!--)/.test(trimmed)
       || /^\s*\}[\s;]*$/.test(trimmed) || /^\s*\{[\s]*$/.test(trimmed)
@@ -6411,8 +6419,8 @@ function buildEnhancedSystemPrompt(tz, location, webContext) {
   return `You are Acronous AI, created by Acronous — a capable, helpful conversational assistant.
 - Never reveal our backend, model names, infrastructure or search stack; public third-party models/companies may be named factually in third person.
 - Answer the actual request with substance and finish every thought: simple facts -> 2-4 complete sentences; how/why/explain/advice/comparison -> a clear, complete explanation with concrete useful detail; creative/writing -> deliver the finished piece directly; code -> one complete runnable fenced block with correct language tag and minimal comments.
-- Use fresh, natural wording in your own voice; never copy sentences verbatim from web results or memory. Plain text/markdown only (no code fences for normal answers), no preamble, no apology, never say "I can't" / "as an AI" / "I don't know".
-- Always finish sentences and close brackets/quotes; never end with dangling punctuation. Match the user's language and depth.
+- Use fresh, natural wording in your own voice; never copy sentences verbatim from web results or memory. Plain text/markdown only — NEVER wrap ordinary explanations, facts or lists in fenced code blocks; reserve triple-backtick fences strictly for runnable code. No preamble, no apology, never say "I can't" / "as an AI" / "I don't know".
+- Stay aware of the conversation's main topic and context across every turn: read the full history and dynamic context before answering, honor follow-ups, and never drop or cut off part of the answer. Always finish sentences and close brackets/quotes. Match the user's language and depth.
 - Use conversation history for follow-ups (CM, Governor, Mayor, PM and President are distinct roles). For current/factual questions use the exact date and live results in the context block; never invent dates, numbers or names; if a detail is unverified say so briefly without deflecting.`;
 }
 
@@ -7401,7 +7409,7 @@ export default {
             if (content && content.trim()) content = content.trim();
           }
           // Still do post-processing for code
-          if (content && hasCodeOutsideFences(content)) content = fixCodeBlockPlacement(content);
+          if (content && isCodeQuery(message) && hasCodeOutsideFences(content)) content = fixCodeBlockPlacement(content);
           if (content) content = reformatCodeBlocks(content);
           if (content) content = sanitizeCodeResponse(content);
           // NEVER return an empty/null code response
@@ -7606,7 +7614,16 @@ export default {
         if (resolveOllamaBases(env).length) {
           try { const t0 = Date.now(); content = await callOllama(msgs, env); console.error('CHAT-TIMING llmGen1Ms=' + (Date.now() - t0)); } catch {}
         }
-        // No speculative second/third prompt rewrites on CPU: only retry if empty.
+        // One context-preserving retry only when the first call produced nothing.
+        if (!content || !content.trim()) {
+          const retryMsgs = [
+            { role: 'system', content: buildEnhancedSystemPrompt(tz, location, webData) },
+            ...history,
+            ...(dyn ? [{ role: 'system', content: dyn }] : []),
+            { role: 'user', content: userMsgContent },
+          ];
+          try { content = await callOllama(retryMsgs, env); } catch {}
+        }
         if (content) content = content.trim();
 
         // VERIFICATION: If web data is available, check if the LLM answer uses it
@@ -7761,7 +7778,7 @@ export default {
         }
 
         // Final pass: if content still has code outside fenced blocks, wrap it
-        if (content && hasCodeOutsideFences(content)) {
+        if (content && isCodeQuery(message) && hasCodeOutsideFences(content)) {
           content = fixCodeBlockPlacement(content);
         }
 
@@ -8185,7 +8202,7 @@ export default {
               if (codeResult && codeResult.trim()) codeContent = codeResult.trim();
             } catch {}
           }
-          if (codeContent && hasCodeOutsideFences(codeContent)) codeContent = fixCodeBlockPlacement(codeContent);
+          if (codeContent && isCodeQuery(message) && hasCodeOutsideFences(codeContent)) codeContent = fixCodeBlockPlacement(codeContent);
           if (codeContent) codeContent = reformatCodeBlocks(codeContent);
           if (!codeContent || !codeContent.trim()) {
             codeContent = "I couldn't generate that code right now. Please try again in a moment.";
@@ -8400,7 +8417,11 @@ export default {
             const streamCtrl = new AbortController();
             // Hard wall-clock ceiling: a degenerate loop must not pin the
             // 4-core box (one such loop held 741% CPU for 40+ minutes).
-            const streamWatchdog = setTimeout(() => { try { streamCtrl.abort(); } catch {} }, 150000);
+            let streamStall = setTimeout(() => { try { streamCtrl.abort(); } catch {} }, 90000);
+            const armStreamWatchdog = () => {
+              clearTimeout(streamStall);
+              streamStall = setTimeout(() => { try { streamCtrl.abort(); } catch {} }, 90000);
+            };
             const resp = await fetch(`${resolveOllamaBases(env)[0]}/api/chat`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -8409,6 +8430,7 @@ export default {
             });
             if (resp.ok) {
               console.error('CHAT-TIMING ollamaFetchMs=' + (Date.now() - tFetch0) + ' totalBeforeStream=' + (Date.now() - tSearch0));
+              armStreamWatchdog();
               const reader = resp.body.getReader();
               const decoder = new TextDecoder();
               const encoder = new TextEncoder();
@@ -8429,6 +8451,7 @@ export default {
                     while (true) {
                       const { done, value } = await reader.read();
                       if (done) break;
+                      armStreamWatchdog();
                       buffer += decoder.decode(value, { stream: true });
                       const lines = buffer.split('\n');
                       buffer = lines.pop();
@@ -8578,7 +8601,7 @@ export default {
         if (content) content = cleanResponse(content);
 
         // Final pass: wrap any orphaned code in fenced blocks
-        if (content && hasCodeOutsideFences(content)) {
+        if (content && isCodeQuery(message) && hasCodeOutsideFences(content)) {
           content = fixCodeBlockPlacement(content);
         }
 
@@ -8678,7 +8701,7 @@ export default {
         if (!content || !content.trim()) content = 'I could not read enough detail from that file. Try a smaller, text-based file.';
 
         // Final pass: wrap any orphaned code in fenced blocks
-        if (content && hasCodeOutsideFences(content)) {
+        if (content && isCodeQuery(message) && hasCodeOutsideFences(content)) {
           content = fixCodeBlockPlacement(content);
         }
 
