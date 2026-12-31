@@ -19,6 +19,18 @@ subprojects {
     project.evaluationDependsOn(":app")
 }
 
+// AGP 9.3.1's release-vital lint crashes on generated plugin sources
+// (e.g. camera_android_camerax AnalyzerProxyApi.java: NoSuchMethodError in
+// JavaDocParser.parseDataItem), failing clean CI builds. Lint is not part of
+// the release artifact, so skip lint tasks for the app and all plugins.
+subprojects {
+    tasks.configureEach {
+        if (name.startsWith("lint") || name.contains("LintVital")) {
+            enabled = false
+        }
+    }
+}
+
 tasks.register<Delete>("clean") {
     delete(rootProject.layout.buildDirectory)
 }
