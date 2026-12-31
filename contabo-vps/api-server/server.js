@@ -2239,14 +2239,14 @@ app.post('/v1/chat/generate-natural-response', async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// VPS-local brain proxy — agentic stack / MCP / folder workspace / traces
+// VPS-local brain proxy - agentic stack / MCP / inline folder analysis / traces
 // ---------------------------------------------------------------------------
 // Everything runs INSIDE this Contabo VPS: brain container (127.0.0.1:8000),
 // Nginx on :80, and this API server on :3000. Cloudflare is optional edge /
 // tunnel only — none of these endpoints require a Cloudflare Worker.
-// Folder routes enforce Pro/Ultra using the VPS entitlements DB (synced from
-// central billing when available), so hitting the VPS IP directly cannot
-// bypass the subscription gate.
+// Legacy folder entitlement helpers remain for compatibility with older
+// billing sync jobs; inline folder analysis is free on every plan and has
+// no plan gate. The VPS endpoints stay private behind the internal key.
 const BRAIN_INTERNAL_URL = (process.env.ACRONOUS_BRAIN_URL || 'http://brain:8000').replace(/\/$/, '');
 const FOLDER_PRO_PLANS = new Set(
   (process.env.ACRONOUS_FOLDER_PLANS || 'ai_pro_monthly,ai_ultra_monthly')
@@ -2334,9 +2334,9 @@ app.all(/^\/v1\/(agentic(?:\/.*)?|mcp)$/, (req, res) => {
   return proxyToBrain(req, res, req.path, { timeoutMs: 300000 });
 });
 
-// /v1/folder/* — VPS-native folder API (Pro/Ultra only), maps to brain workspace
-// Free on-device folder reading: only read-only inline folder analysis is
-// exposed, with no plan gate and no VPS folder storage.
+// /v1/folder/* — free on-device folder reading for every plan.
+// Only read-only inline folder analysis is exposed, with no plan gate and
+// no VPS folder storage; all other legacy folder endpoints return 404.
 app.all(/^\/v1\/folder(?:\/.*)?$/, async (req, res) => {
   if (req.path !== '/v1/folder/analyze') {
     return jsonOk(res, { error: 'not_found', response: 'This endpoint is no longer available.' }, 404);

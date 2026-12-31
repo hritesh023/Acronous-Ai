@@ -1,3 +1,5 @@
+__version__ = "0.1.1"
+
 from acronous_llm.config import AcronousConfig
 from acronous_llm.neural import AcronousNeuralEngine
 from acronous_llm.core import AcronousCoreEngine

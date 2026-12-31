@@ -4867,14 +4867,15 @@ function paywallResponse(env, kind, used, limit) {
   }, 402);
 }
 
-// ── Pro/Ultra read-only folder analysis gate ─────────────────────────────
+// ── Free on-device read-only folder analysis (all plans) ─────────────────
 // Inline text/code files are analyzed in-memory; nothing is stored on the VPS.
 function folderUserKey(quotaId) {
   return String(quotaId || 'anon').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 96) || 'anon';
 }
 
 // Local folder reading/analysis is free on every plan (on-device files,
-// analyzed in-memory; no VPS storage or quota is used).
+// analyzed in-memory; no VPS storage or quota is used). Kept as no-op helpers
+// so existing call sites stay readable and backwards compatible.
 async function folderIntelligenceAllowed() {
   return true;
 }
@@ -4922,8 +4923,8 @@ async function folderBrainRequest(env, path, body) {
   return { ok: false, status: 0, data: null };
 }
 
-// Fire-and-forget entitlement sync to the VPS-local DB so the brain enforces
-// Pro/Ultra folder gates itself without needing Cloudflare in the hot path.
+// Fire-and-forget entitlement sync to the VPS-local DB for billing audit and
+// compatibility. Inline folder analysis itself is free on every plan.
 function syncEntitlementToBrain(env, ctx, quotaId, planId, untilMs) {
   const secret = String(env.ACRONOUS_SYNC_SECRET || '').trim();
   if (!secret || !quotaId || !quotaId.startsWith('u:')) return;
@@ -6808,7 +6809,7 @@ export default {
           api_credits: credits,
           folder_intelligence: {
             allowed: await folderIntelligenceAllowed(env, quotaId),
-            plans: ['ai_pro_monthly', 'ai_ultra_monthly'],
+            plans: ['ai_free', 'ai_starter_monthly', 'ai_plus_monthly', 'ai_pro_monthly', 'ai_ultra_monthly'],
           },
           ...(env.ACRONOUS_BRAIN_PUBLIC_URL ? (() => {
             const base = String(env.ACRONOUS_BRAIN_PUBLIC_URL).trim().replace(/\/$/, '');
@@ -7122,8 +7123,8 @@ export default {
         upgrade_urls: UPGRADE_URLS,
         tier_quotas: TIER_QUOTAS,
         folder_intelligence: {
-          allowed: false,
-          plans: ['ai_pro_monthly', 'ai_ultra_monthly'],
+          allowed: true,
+          plans: ['ai_free', 'ai_starter_monthly', 'ai_plus_monthly', 'ai_pro_monthly', 'ai_ultra_monthly'],
         },
         ...(env.ACRONOUS_BRAIN_PUBLIC_URL ? (() => {
           const base = String(env.ACRONOUS_BRAIN_PUBLIC_URL).trim().replace(/\/$/, '');
@@ -8681,10 +8682,10 @@ export default {
       }
     }
 
-    // ── Pro/Ultra VPS-backed folder intelligence ──────────────────────────
-    // All folder data lives on the Contabo VPS (brain container), isolated by
-    // a server-derived user_key. Devices only upload text for analysis or
-    // display/download folders that were created on the VPS.
+    // ── Free on-device folder analysis (inline, read-only) ────────────────
+    // Every plan (including Free) can send text/code files inline from the
+    // user's own device. Files are analyzed in-memory by the private brain;
+    // nothing is stored on the VPS and folders are created locally on-device.
     if (path === '/v1/folder/analyze' && request.method === 'POST') {
       let sessionId = 'default';
       try {
