@@ -131,6 +131,19 @@ async function brainFetch(env, path, body, timeoutMs) {
   return null;
 }
 
+// A RAG memory hit is only served if it is a real answer. Error / fallback
+// strings that were accidentally taught back into the brain ("I hit a snag…",
+// "I'm having trouble completing that right now") must never be replayed as
+// confident memory — callers fall through to fresh generation instead.
+function isUsableRagAnswer(answer) {
+  const a = String(answer || '').trim();
+  if (a.length < 2) return false;
+  if (/^(?:i'?m having trouble|i hit a snag|i couldn'?t|i could not|sorry\b|i apologi[sz]e\b|as an ai\b|please try again|something went wrong|unable to\b|cannot (?:answer|process|complete)\b|no answer\b)/i.test(a)) return false;
+  if (/\b(?:having trouble completing|hit a snag putting that together|send your message again in a moment|ask me again in a moment|please try again in a moment|right now\. please try again)\b/i.test(a) && a.length < 240) return false;
+  if (/^(?:i'?m having trouble|i hit a snag)/i.test(a)) return false;
+  return true;
+}
+
 // Fast path. Returns {answer, confidence} or null when memory is unsure.
 // A null result is the NORMAL case for anything new — the caller then
 // generates normally, which is exactly the intended fall-through.
@@ -143,6 +156,7 @@ async function brainAnswer(env, query, opts = {}) {
     source: opts.source || 'acronous',
   }, opts.budgetMs || 900);
   if (!data || !data.answerable || !data.answer || !String(data.answer).trim()) return null;
+  if (!isUsableRagAnswer(data.answer)) return null;
   return { answer: String(data.answer).trim(), confidence: data.confidence || 0, cached: !!data.cached, ms: data.ms || 0 };
 }
 
@@ -165,6 +179,9 @@ function brainLearn(ctx, env, payload) {
   try {
     if (!ctx || typeof ctx.waitUntil !== 'function') return;
     if (resolveBrainBases(env).length === 0) return;
+    // Never teach fallback / error strings back into the brain's RAG memory —
+    // they would later be replayed as confident "memory" answers.
+    if (!isUsableRagAnswer(payload.text)) return;
     const pr = brainFetch(env, '/v1/rag/learn', {
       text: String(payload.text || '').slice(0, 2000),
       query: String(payload.query || '').slice(0, 500),
@@ -1220,39 +1237,92 @@ async function webSearch(query, env = {}) {
 }
 
 function isCodeQuery(message) {
-  const m = message.trim().toLowerCase();
-  if (!m) return false;
-  // Explicit code markers — these alone prove code intent even inside a
-  // question ("how do I write python code to…?").
-  const explicit =
-    /```/.test(message) ||
-    /\b(write|give|show|provide|generate)\b.{0,24}\b(code|program)\b/i.test(m) ||
-    /\b(create|make|build|write|implement)\b.{0,24}\b(function|method|class|script|program|code|algorithm)\b/i.test(m) ||
-    (/\b(python|javascript|typescript|java|c\+\+|c#|go|rust|ruby|php|swift|kotlin|dart|scala|perl|lua|html|css|sql|bash|shell|powershell)\b/i.test(m) &&
-     /\b(code|program|function|script|debug|compile|syntax|error|algorithm|solution)\b/i.test(m));
-  // Info-seeking questions about the world ("create a solution for hair
-  // fall", "which food converts fat in the body") match the loose
-  // builder-verb patterns below but are NOT code — without this guard they
-  // get routed to the code model, whose prompt ORDERS fenced code output,
-  // so everyday questions come back as code blocks.
-  if (isInfoQuery(message) && !explicit) return false;
-  // Explicit code requests ('routine' excluded — "make a morning routine"
-  // is not programming; see note on 'solution' below)
-  if (/\b(write|create|generate|code|program|function|class|implement|develop|build|make|code)\b.*(code|program|function|class|script|algorithm|method|snippet)/i.test(m)) return true;
-  if (/\b(code|program|function|class|script|algorithm|method)\b.*\b(in|using|with|for)\b.*(python|javascript|java|c\+\+|c#|go|rust|ruby|php|swift|kotlin|typescript|dart|r|scala|perl|lua|html|css|sql|bash|shell|powershell)\b/i.test(m)) return true;
-  if (/\b(python|javascript|java|c\+\+|c#|go|rust|ruby|php|swift|kotlin|typescript|dart|r|scala|perl|lua)\b.*\b(code|program|function|class|script|implement|write|create)\b/i.test(m)) return true;
-  // Common coding requests (note: 'solution' and 'routine' are deliberately
-  // NOT code nouns — "create a solution for hair fall" and "make a morning
-  // routine" are everyday questions, not programming tasks)
-  if (/\b(write|create|generate|implement|code)\b.*\b(a|an|the|me|for)\b.*\b(program|function|class|script|method|algorithm|code)\b/i.test(m)) return true;
-  if (/\b(palindrome|fibonacci|factorial|prime|sorting|binary\s+search|linked\s+list|binary\s+tree|hash|stack|queue|graph|dynamic\s+programming|recursion|iteration)\b/i.test(m) && /\b(code|program|function|implement|write|create|in|using|python|java|javascript|c\+\+)\b/i.test(m)) return true;
-  // "write code" / "code in" patterns
-  if (/\b(write|give|show|provide)\b.*\b(code|program)\b/i.test(m)) return true;
-  if (/\bcode\s+in\b/i.test(m)) return true;
-  // Specific coding task patterns (bare 'in|using' removed from the trigger
-  // set — "food that converts fat in the body" is nutrition, not code;
-  // real code tasks name a language or code noun instead)
-  if (/\b(to|that|which)\b.*\b(checks?|finds?|counts?|calculates?|converts?|sorts?|reverses?|validates?|parses?|extracts?|generates?|determines?|detects?)\b/i.test(m) && /\b(code|program|function|implement|write|create|python|java|javascript|c\+\+)\b/i.test(m)) return true;
+  const raw = String(message || '').trim();
+  if (!raw) return false;
+  if (raw.includes('```')) return true;
+  const m = raw.toLowerCase().replace(/[\u2019]/g, "'");
+
+  // Everyday phrases that contain "code" but are NOT programming.
+  const scrubbed = m
+    .replace(/\b(?:dress\s+code|code\s+of\s+(?:conduct|ethics|behaviou?r)|moral\s+code|ethical\s+code|pin\s*code|zip\s*code|postal\s+code|area\s+code|country\s+code|city\s+code|dial(?:ing)?\s*code|std\s*code|colou?r\s+code|qr\s*code|bar\s*code|barcode|cheat\s+code|promo\s+code|coupon\s+code|discount\s+code|referral\s+code|invite\s+code|verification\s+code|one[-\s]?time\s+(?:password|code)|otp|error\s+code|status\s+code|genetic\s+code|dna\s+code|code\s+word|code\s+name|codename)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!scrubbed) return false;
+
+  const hasLang =
+    /\b(?:python3?|javascript|typescript|java|c\+\+|cpp|c#|csharp|golang|rust|ruby|php|swift|kotlin|dart|scala|perl|lua|haskell|matlab|bash|powershell|sql|html5?|css3?|react(?:\.js|js)?|node(?:\.js|js)?|django|flask|laravel|jquery|tailwind|assembly|fortran|cobol|elixir|erlang|clojure|solidity|vba|jsx|tsx|svelte|vue(?:\.js|js)?|mongodb|postgresql|mysql)\b/i.test(m) ||
+    /\b(?:in|using|with|for|write|learn|through)\s+(?:go|r|c|js|ts|vb)\b|\b(?:go|r|c|js|ts|vb)\s+(?:code|program|function|script|class|method|snippet|language|programming)\b/i.test(m);
+
+  // Definition / explanation / comparison questions about computing are
+  // answered in prose, not as code blocks — unless the user explicitly asks
+  // us to write code or a program.
+  const conceptQuestion = /^(?:what|why|which|when|where|who|how\s+(?:does|do|did|is|are|can|should|much|many|long)|define|explain|describe|tell\s+me\s+about|difference|compare|contrast|advantages?|disadvantages?|pros?\s+and\s+cons?|meaning|full\s+form|types?\s+of|examples?\s+of|history\s+of|features?\s+of|uses?\s+of|importance\s+of|role\s+of|is|are|was|were|can|could|should|would|do|does|did|will|has|have)\b/i.test(scrubbed);
+  const explicitCodeWrite =
+    /\b(?:write|give|show|provide|generate|create|make|build|implement|develop|debug|fix|refactor|optimize|complete|convert|rewrite)\b[^.?!\n]{0,28}\b(?:source\s+code|code|program|function|script|snippet|class|method|regex|regular\s+expression|query|algorithm)\b/i.test(scrubbed) ||
+    /\b(?:with|using)\s+(?:an?\s+|the\s+)?(?:example\s+)?(?:code|program|script)\b/i.test(scrubbed) ||
+    (hasLang && /\b(?:code|program|script)\b[^.?!\n]{0,12}\b(?:for|to)\b/i.test(scrubbed));
+  const howToAction = /^how\s+(?:do|can|should|would|to)\s+(?:i|we|you|one)?\s*(?:write|create|make|build|implement|code|fix|debug|reverse|sort|find|calculate|check|convert|parse|validate|count|generate|print|read|fetch|use)\b/i.test(scrubbed);
+  if (conceptQuestion && !explicitCodeWrite && !howToAction) return false;
+
+  // School / exam prose tasks: "write a note on...", "write a letter to the
+  // class teacher", "write the function of the heart", "write a script for a
+  // play", "write a programme for annual day". These are never code.
+  // The prose noun must be the DIRECT object of the verb ("write a letter…"),
+  // so code requests that merely mention an email/table/report later
+  // ("write a regex to validate an email") are not caught here.
+  const proseTask = /^(?:write|give|prepare|draft|make|create|compose|describe|explain|list|state|mention|discuss|elaborate|define|differentiate|compare)\s+(?:(?:a|an|the|short|brief|detailed|long|one|two|three|few|simple|good|small|nice)\s+){0,3}(?:notes?(?![- ]?(?:taking|pad|book|app))|letter|application|essay|paragraph|article|speech|story|poem|report|summary|precis|review|definition|differences?|explanation|diagram|chart|table|list|poster|slogan|message|email|e-mail|debate|biography|autobiography)\b/i.test(scrubbed)
+    || /\b(?:write|create|prepare|make|give)\b[^.?!\n]{0,24}\bprogram(?:me)?\s+for\s+(?:the\s+|a\s+|an\s+|our\s+)?(?:annual|farewell|welcome|sports|teachers?'?s?|children'?s?|christmas|new\s+year|independence|republic|function|event|day|festival|celebration|assembly|morning|evening|dance|music|stage|talent|quiz|debate|anchoring|hosting)\b/i.test(scrubbed)
+    || /\b(?:write|create|prepare|make|give)\b[^.?!\n]{0,24}\bscript\s+(?:for|of|on)\s+(?:(?:a|an|the|our|my|your|his|her|their)\s+)?(?:(?:school|college|annual|short|stage|street|one[-\s]?act|comedy|drama|theatre|theater|radio|youtube|instagram|tiktok|film|movie|video|news)\s+){0,2}(?:play|movie|film|video|speech|debate|drama|skit|function|event|show|presentation|youtube|reel|podcast|story|animation|short\s+film|documentary|ad|advertisement|wedding|anchoring|hosting|news)\b/i.test(scrubbed);
+  const functionOfSubject = /\bfunctions?\s+of\s+(?!your\s+(?:choice|own)\b)/i.test(scrubbed);
+  if (proseTask || functionOfSubject) return false;
+
+  // Setup / installation guides are prose steps, not code generation.
+  if (/^(?:how\s+to\s+|how\s+(?:do|can|should)\s+(?:i|we|you)\s+)?(?:install|uninstall|set\s*up|setup|download|update|upgrade)\b/i.test(scrubbed)
+      && !/\b(?:write|create|build|make|generate)\b[^.?!\n]{0,24}\b(?:code|program|script|function|class|app)\b/i.test(scrubbed)) {
+    return false;
+  }
+
+  // Supporting programming words / CS task terms used to disambiguate
+  // "class", "method", "script", "program" and "algorithm" from plain English.
+  const ctx = /\b(?:object|constructor|inherit(?:ance)?|instance|attribute|variable|array|loop|return|parameter|argument|api|library|framework|module|import|compile|debug|syntax|data\s+structure|oop|exception|interface|callback|endpoint|property|extends|implements|override|static|void|public|private)\b/i;
+  const csTask = /\b(?:sort(?:ing)?|search(?:ing)?|palindrome|fibonacci|factorial|prime|armstrong|anagram|matrix|recursion|recursive|reverse|string|list\b(?!\s+of\b)|tuple|dict(?:ionary)?|stack|queue|tree|graph|node|linked\s+list|hash|regex|regular\s+expression|sql|query|loop|pattern|calculator|converter|validator|parser|scraper|api|database)\b/i;
+  const programEvent = /\bprogram(?:me)?\s+(?:for|on|about|in)\s+(?:the\s+|a\s+|an\s+|our\s+)?(?:annual|farewell|welcome|sports|teachers?'?s?|children'?s?|christmas|new\s+year|independence|republic|function|event|day|festival|celebration|assembly|morning|evening|dance|music|stage|talent|quiz|debate|poetry|story|anchoring|hosting)\b/i;
+  const scriptPlay = /\bscript\s+(?:for|of|on)\s+(?:(?:a|an|the|our|my|your|his|her|their)\s+)?(?:(?:school|college|annual|short|stage|street|one[-\s]?act|comedy|drama|theatre|theater|radio|youtube|instagram|tiktok|film|movie|video|news)\s+){0,2}(?:play|movie|film|video|speech|debate|drama|skit|function|event|show|presentation|youtube|reel|podcast|story|animation|short\s+film|documentary|ad|advertisement|wedding|anchoring|hosting|news)\b|\b(?:movie|film|tv|video|play|drama|youtube|reel|podcast)\s+script\b/i;
+  const classProse = /\b(?:in|of|to|for|from|with|between|among|whole|entire|our|my|his|her|their)\s+(?:\w+\s+){0,2}class\b|\bclass\s+(?:teacher|monitor|mates?|fellows?|students?|room|work|tests?|notes?|timetable|schedule|society|committee|party|system|struggle|conflict|war|politics|trip|picnic|assembly|function|birthday|diagram|chart|table|10|11|12|9|8|7|6|5|[1-9](?:st|nd|rd|th))\b|\bclass\s+of\s+\d{4}\b/i.test(scrubbed);
+  // "write/give ... a function" directly — NOT "give me a list of functions".
+  // "method" is checked separately with programming context because of
+  // phrases like "write a method to solve this equation".
+  const directFuncAsk = /\b(?:write|create|make|build|implement|define|develop|code|give|show|provide|need|want)\b(?:\s+(?!of\b|in\b|for\b|list\b|types?\b|kinds?\b|examples?\b|set\b|number\b)[a-z0-9_+#.-]+){0,4}\s+function\b/i.test(scrubbed);
+
+  // 1) Unambiguous programming phrases
+  if (/\b(?:source\s+code|code\s+snippet|code\s+block|programming|programming\s+language|pseudo\s*code)\b/i.test(scrubbed)) return true;
+
+  // 2) Builder verb + programming noun
+  const wantsCode = /\b(?:write|create|make|build|generate|implement|develop|code|design|debug|fix|refactor|optimize|complete|convert|rewrite|connect|fetch|read|parse|scrape|automate|query|sort|reverse|validate|download|upload|send|save|insert|update|delete|integrate|give|show|provide|need|want|help\s+me\s+(?:write|create|make|build|code|implement))\b/i.test(scrubbed);
+  if (wantsCode) {
+    if (/\bcode\b/i.test(scrubbed) && (hasLang || ctx.test(scrubbed) || csTask.test(scrubbed) || /\b(?:write|create|generate|debug|fix|refactor|complete|convert|rewrite|implement|develop)\b/i.test(scrubbed))) return true;
+    if (/\bprograms?\b/i.test(scrubbed) && !programEvent.test(scrubbed)) return true;
+    if (/\bscripts?\b/i.test(scrubbed) && !scriptPlay.test(scrubbed) && (hasLang || csTask.test(scrubbed) || ctx.test(scrubbed) || /\b(?:write|create|generate|debug|fix|refactor|complete|convert|rewrite|implement|develop)\b/i.test(scrubbed))) return true;
+    if (directFuncAsk) return true;
+    if (/\bmethods?\b/i.test(scrubbed) && (hasLang || csTask.test(scrubbed) || ctx.test(scrubbed) || /\b(?:called|named|parameter|argument|return|class|object|overload(?:ing)?|static|void|public|private)\b/i.test(scrubbed) || /\bmethods?\s+(?:that|which)\s+(?:returns?|prints?|takes?|accepts?|adds?|subtracts?|multiplies?|calculates?|checks?|finds?|sorts?|reverses?|computes?|counts?|converts?|validates?)\b/i.test(scrubbed))) return true;
+    if (/\bclass\b/i.test(scrubbed) && !classProse && (hasLang || /\b(?:object|constructor|inherit(?:ance)?|instance|attribute|property|method|function|extends|implements|override|static|void|public|private|new)\b/i.test(scrubbed) || /\bclass\s+(?:called|named)\b/i.test(scrubbed) || /\bclass\s+[A-Z]\w+\b/.test(raw))) return true;
+    if (/\balgorithms?\b/i.test(scrubbed) && (hasLang || /\b(?:code|program|function|script|implement)\b/i.test(scrubbed))) return true;
+    if (/\b(?:regex|regular\s+expression)\b/i.test(scrubbed)) return true;
+    if (hasLang && /\b(?:write|create|implement|code|program|build|develop)\b[^.?!\n]{0,20}\b(?:in|using|with)\b/i.test(scrubbed)) return true;
+    if (hasLang && /\b(?:html|css|sql|query|bash|shell|powershell|regex|regular\s+expression)\b/i.test(scrubbed) && /\b(?:write|create|make|build|design|style|develop|implement|format)\b/i.test(scrubbed)) return true;
+    if (hasLang && /\b(?:connect|fetch|read|write|parse|open|save|send|scrape|automate|convert|download|upload|print|reverse|sort|search|filter|validate|generate|create|build|make|implement|debug|fix|integrate|query|insert|update|delete)\b/i.test(scrubbed)) return true;
+    if (/\b(?:website|webpage|web\s+page|app|game|bot|scraper|form|layout|component|api|server|database|calculator|converter|clock|todo)\b/i.test(scrubbed) && /\b(?:create|make|build|design|develop|implement)\b/i.test(scrubbed)) return true;
+  }
+
+  // 3) "code for/to ..." without a builder verb
+  if (/\bcode\b/i.test(scrubbed) && (hasLang || ctx.test(scrubbed) || csTask.test(scrubbed))) return true;
+
+  // 4) Language named + a programming task ("reverse a string in python")
+  if (hasLang && (ctx.test(scrubbed) || csTask.test(scrubbed))) return true;
+
+  // 5) CS exercise term + explicit implementation/code/program request
+  if (csTask.test(scrubbed) && /\b(?:code|program|function|implement|python|java|javascript|c\+\+|c#|programming)\b/i.test(scrubbed)) return true;
+
   return false;
 }
 
@@ -1624,6 +1694,9 @@ const VALID_CODE_LANGS = new Set([
 function fixCodeBlockPlacement(text) {
   if (!text) return text;
 
+  // Fenced blocks holding plain prose are never code — release them first.
+  text = unwrapPlainTextCodeBlocks(text);
+
   // Detect if a code block contains explanation text instead of code
   // A line is "explanation" only if it's clearly prose — never strip actual code
   function isExplanationLine(line) {
@@ -1640,18 +1713,11 @@ function fixCodeBlockPlacement(text) {
     return alphaRatio > 0.85 && trimmed.length > 30 && /\.\s*$/.test(trimmed) && /^[A-Z]/.test(trimmed);
   }
 
-  // Detect if a line looks like source code
+  // Detect if a line looks like source code. Uses the strict line classifier
+  // shared with the prose-fence detector: markdown bullets ("* item"),
+  // headings ("# Title") and prose with parentheses are NOT code.
   function isCodeLine(line) {
-    const trimmed = line.trim();
-    if (!trimmed) return false;
-    const codeTokens = (trimmed.match(/[{}();=]/g) || []).length;
-    if (codeTokens >= 3) return true;
-    if (codeTokens >= 2 && /\b(?:def|class|function|const|let|var|return|import|from|public|private|static|void|int|float|String|print|SELECT|echo)\b|[{};]=/.test(trimmed)) return true;
-    if (/^(?:#include|#define|#ifdef|#ifndef|#endif|#pragma|import |from |export |const |let |var |function |class |def |public |private |protected |static |void |int |float |double |char |string |bool |return |if |else|for |while |switch |case |try |catch |elif |except |finally |with |as |yield |async |await |print|self\.|this\.|super\()/.test(trimmed)) return true;
-    if (/^(?:\s*(?:\/\/|#|\/\*|\*\/|\*|<!--))/.test(trimmed)) return true;
-    if (/^\s*\}[\s;]*$/.test(trimmed) || /^\s*\{[\s]*$/.test(trimmed)) return true;
-    if (/^\s*(?:<\/?[a-zA-Z][\w-]*)/.test(trimmed)) return true;
-    return false;
+    return isProseFenceCodeLine(line);
   }
 
   // Detect language from code content
@@ -1738,68 +1804,95 @@ function fixCodeBlockPlacement(text) {
   return text.replace(/\n{3,}/g, '\n\n').trim();
 }
 
+// ── Prose-fence detection ────────────────────────────────────────────
+// Small local models sometimes wrap ordinary answers (facts, lists, steps)
+// inside ``` fences. These helpers identify fenced blocks that contain prose
+// rather than code so they can be unwrapped and rendered as normal text.
+const PROSE_FENCE_STRONG_CODE_RES = [
+  /=>|->|::|===|!==|==|!=|&&|\|\||\+=|-=|\*=|\/=|\+\+|--/,
+  /<\/?[A-Za-z][\w-]*(?:\s[^>]*)?\/?>/,
+  /[{}]/,
+  /;\s*$/,
+  /^\s*"[^"]+"\s*:/,
+  /^\s*(?:(?:const|let|var|final|val|my|local|auto|int|float|double|String|char|bool|boolean|long|short|byte)\s+)?[A-Za-z_$][\w$.[\]<>]*\s*(?:=|\+=|-=|\*=|\/=|:=)\s*\S/,
+  /^\s*(?:async\s+)?def\s+[A-Za-z_]\w*\s*\(/,
+  /^\s*(?:public|private|protected|static|final|abstract|\s)*(?:class|interface|enum|record)\s+[A-Za-z_]\w*/,
+  /^\s*(?:export\s+)?(?:async\s+)?function\s*\*?\s*[A-Za-z_$]*\s*\(/,
+  /^\s*(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=/,
+  /^\s*import\s+[A-Za-z_{*'"]/,
+  /^\s*from\s+[\w.]+\s+import\b/,
+  /^\s*export\s+(?:default|const|let|var|function|class|async|\{)/,
+  /^\s*package\s+[a-z][\w.]*\s*;?\s*$/,
+  /^\s*using\s+[A-Z][\w.:]*\s*;?\s*$/,
+  /^\s*namespace\s+[\w.]/,
+  /^\s*#(?:include|define|pragma|ifdef|ifndef|endif)\b/,
+  /^\s*(?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*\s*\(.*\)\s*;?\s*$/,
+  /^\s{2,}return\b/,
+  /^\s*(?:print|println|printf|scanf|echo|puts)\b/,
+  /^\s*(?:console|System)\.\w+/,
+  /^\s*(?:if|for|while|switch|catch|else\s+if)\s*\(.*\)\s*\{?\s*$/,
+  /^\s*(?:else|try|finally|do)\s*\{?\s*$/,
+  /^\s*(?:if|elif|for|while|with|else|try|except|finally)\b.*:\s*$/,
+  /^\s*(?:public|private|protected|static|final|abstract|void)\b.*(?:\{|\()/,
+  /^\s*(?:int|float|double|char|long|short|byte|bool|boolean|String)\s+\w+\s*[=(;]/,
+  /^\s*return\b.*[;)\]}]\s*$/,
+  /^\s*return\s+(?:[\w$.[\]()]+\s*[+\-*/%<>=!&|]+\s*[\w$.[\]()]+|[\w$.[\]()]+)\s*;?\s*$/,
+  /\b(?:SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|CREATE\s+(?:TABLE|DATABASE|INDEX|VIEW)|ALTER\s+TABLE|DROP\s+(?:TABLE|DATABASE|INDEX))\b/i,
+  /^\s*(?:\/\/|\/\*|\*\/|<!--|#!)/,
+  /^\s*[.#]?[A-Za-z][\w-]*\s*\{/,
+  /^\s*[a-z-]+\s*:\s*[^;]+;\s*$/,
+  /^\s*(?:npm|npx|pnpm|yarn|pip3?|python3?|node|git|cd|ls|mkdir|rm|cp|mv|curl|wget|docker|sudo|apt(?:-get)?|brew|flutter|dart|javac?|gcc|g\+\+|cargo|rustc|echo|export|source|chmod|chown|ssh|scp|kubectl|terraform|aws|gcloud|go\s+(?:build|run|test|mod|get|install|version))\b\s+\S/,
+];
+const PROSE_FENCE_BULLET_RE = /^(?:[-*\u2022]\s+|\d+[.)]\s+)/;
+const PROSE_FENCE_CODEISH_BULLET_RE = /[{};]|=>|==|!=|\w+\([^)]*\)\s*;?\s*$/;
+const PROSE_FENCE_WORD_RE = /[A-Za-z][A-Za-z'\u2019-]*/g;
+
+function isProseFenceCodeLine(raw) {
+  const rawStr = String(raw || '');
+  if (/^\s{2,}return\b/.test(rawStr)) return true;
+  const t = rawStr.trim();
+  if (!t) return false;
+  if (PROSE_FENCE_BULLET_RE.test(t) && !PROSE_FENCE_CODEISH_BULLET_RE.test(t)) return false;
+  for (const re of PROSE_FENCE_STRONG_CODE_RES) {
+    if (re.test(t)) return true;
+  }
+  return false;
+}
+
+function isProseFenceProseLine(raw) {
+  const t = String(raw || '').trim();
+  if (!t) return false;
+  if (isProseFenceCodeLine(t)) return false;
+  if (PROSE_FENCE_BULLET_RE.test(t)) return true;
+  if (/^#{1,6}\s+\S/.test(t)) return true;
+  const words = (t.match(PROSE_FENCE_WORD_RE) || []).length;
+  if (words < 3) return false;
+  if (/[{};=<>]|\(\)|\[\]/.test(t)) return false;
+  if (/[.!?:]\s*$/.test(t)) return true;
+  return words >= 3 && !/[_$]|\w+\(|\w+\.\w+\(/.test(t);
+}
+
+function isProseCodeFence(body) {
+  const lines = String(body || '').split('\n').map(l => l.trim()).filter(Boolean);
+  if (lines.length === 0) return false;
+  let codeLines = 0;
+  let proseLines = 0;
+  for (const line of lines) {
+    if (isProseFenceCodeLine(line)) codeLines++;
+    else if (isProseFenceProseLine(line)) proseLines++;
+  }
+  if (codeLines === 0) return true;
+  if (proseLines > codeLines) return true;
+  if (proseLines > 0 && codeLines / lines.length < 0.4) return true;
+  return false;
+}
+
 function unwrapPlainTextCodeBlocks(text) {
-  if (!text) return text;
-  return text.replace(/```(\w*)\n([\s\S]*?)```/g, (match, lang, code) => {
-    const lines = code.split('\n');
-    const nonEmptyLines = lines.filter(l => l.trim().length > 0);
-    if (nonEmptyLines.length === 0) return match;
-
-    // First check: if the content has natural language patterns, it's likely prose
-    const fullText = nonEmptyLines.join(' ');
-    const hasNaturalLanguage = (
-      /\b(?:the|a|an|is|are|was|were|has|have|had|can|could|would|should|will|shall|may|might|must|do|does|did|for|and|but|or|not|with|from|to|in|on|at|by|as|of|that|this|these|those|which|who|whom|whose|where|when|how|what|why|because|since|while|although|however|therefore|moreover|furthermore|nevertheless|consequently|accordingly)\b/i.test(fullText) &&
-      (/\b(?:company|information|recommend|checking|contact|official|website|provide|context|structure|leader|different|specific|names|titles|change|accurate|up-to-date|source|protesting|students|leaked|paper|exam|government|minister|people|country|world|history|culture|tradition|religion|philosophy|science|technology|economy|politics|sports|entertainment|music|art|literature|medicine|education|environment|climate|energy|security|defence|foreign|policy|law|justice|crime|social|community|development|infrastructure|project|plan|scheme|program|initiative|reform|movement|protest|rally|march|strike|boycott|demand|rights|justice|equality|freedom|democracy|constitution|amendment|bill|act|section|clause|article|court|judgment|verdict|sentence|accused|victim|witness|evidence|investigation|agency|department|ministry|bureau|commission|authority|council|committee|parliament|assembly|senate|congress)\b/i.test(fullText) ||
-       /\.\s+[A-Z]/.test(fullText) ||
-       /\b(?:I|you|we|they|he|she|it)\s+(?:can|should|will|would|may|might|must|have|has|had|do|does|did|is|are|was|were)\b/i.test(fullText) ||
-       /\b(?:are\s+(?:the|a|an)\s+\w+\s+(?:who|that|which)|who\s+(?:are|is|was|were)\s+(?:the|a|an)\s+\w+|the\s+(?:reason|cause|cause|purpose|meaning)\s+(?:is|was|are)|it\s+means|this\s+(?:is|was|refers)\s+(?:to|that)|according\s+to|in\s+(?:other|simple)\s+words|essentially|basically|fundamentally|generally|typically|usually|often|sometimes|always|never|rarely|seldom|occasionally|frequently|commonly|widely|deeply|strongly|highly|greatly|extremely|significantly|particularly|especially|specifically|mainly|primarily|chiefly|largely|mostly|partly|partially|slightly|somewhat|fairly|quite|rather|very|too|enough|almost|nearly|barely|hardly|scarcely|merely|simply|just|only|also|too|even|still|already|yet|again|once|twice|often|seldom|never|always|usually|sometimes|frequently|rarely|occasionally|constantly|continually|regularly|periodically|occasionally|intermittently|sporadically)\b/i.test(fullText))
-    );
-    // If it's clearly natural language prose, unwrap immediately
-    // Preserve surrounding newlines so adjacent text doesn't merge
-    if (hasNaturalLanguage && nonEmptyLines.length <= 15) {
-      return '\n' + code.trim() + '\n';
-    }
-
-    let codeLikeCount = 0;
-    let proseLineCount = 0;
-    for (const line of nonEmptyLines) {
-      const trimmed = line.trim();
-      // Strong code indicators: braces, semicolons at end, assignment operators, keywords
-      if (/\{[\s\S]*\}|;\s*$/.test(trimmed) && /[=]/.test(trimmed)) { codeLikeCount++; continue; }
-      if (/^(?:#include|#define|#ifdef|#ifndef|#endif|#pragma|import |from |export |const |let |var |function |class |def |public |private |protected |static |void |int |float |double |char |string |bool |return |if |else|for |while |switch |case |try |catch |elif |except |finally |with |as |yield |async |await |print|self\.|this\.|super\()/.test(trimmed)) { codeLikeCount++; continue; }
-      if (/^\s*(?:\/\/|#|\/\*|\*\/|\*|<!--)/.test(trimmed)) { codeLikeCount++; continue; }
-      if (/^\s*[\{\}][\s;]*$/.test(trimmed)) { codeLikeCount++; continue; }
-      if (/^\s*<\/?[a-zA-Z][\w-]*[\s>\/]/.test(trimmed)) { codeLikeCount++; continue; }
-      // Heuristic: detect prose lines (sentences, bullet points, natural language)
-      const isProse = (
-        (trimmed.length > 15 && /^[A-Z]/.test(trimmed) && /[.!?]\s*$/.test(trimmed)) ||
-        /^[-•*]\s+[A-Z]/.test(trimmed) ||
-        /^\d+[.)]\s+[A-Z]/.test(trimmed) ||
-        /^[A-Z][^.!?:]{15,}[.!?]$/.test(trimmed) ||
-        (trimmed.length > 30 && /^[A-Z]/.test(trimmed) && /[a-z]{4,}/.test(trimmed) && !/[{}=;<>]/.test(trimmed)) ||
-        (/\b(?:the|a|an|is|are|was|has|have|had|can|could|would|should|will|for|and|but|or|not|with|from|to|in|on|at|by|as|of|that|this|which|who|where|when|how|what|why)\b/i.test(trimmed) && trimmed.length > 25 && /[.!?]$/.test(trimmed)) ||
-        // Additional: natural language sentences with common English words
-        (/\b(?:that|which|who|whom|where|when|because|although|however|therefore|moreover|furthermore|nevertheless|consequently|accordingly|thus|hence|so|then|also|too|even|still|already|yet|again|once|twice)\b/i.test(trimmed) && trimmed.length > 20 && !/[{};=]/.test(trimmed)) ||
-        // Sentences that start with articles or pronouns (natural language)
-        (/^(?:The|A|An|This|That|These|Those|It|They|We|You|He|She|I)\s+\w+\s+\w+\s+\w+/.test(trimmed) && trimmed.length > 25 && !/[{};]/.test(trimmed))
-      );
-      if (isProse) { proseLineCount++; continue; }
-      // Short non-prose line — could be code comment or short answer
-      codeLikeCount++;
-    }
-    const total = nonEmptyLines.length;
-    const codeRatio = total > 0 ? codeLikeCount / total : 1;
-    const proseRatio = total > 0 ? proseLineCount / total : 0;
-    // Unwrap if: low code ratio OR majority prose — even if valid lang tag (LLM mis-tagged prose as code)
-    // Preserve surrounding newlines so adjacent text doesn't merge
-    if (codeRatio < 0.40 || proseRatio > 0.40) {
-      return '\n' + code.trim() + '\n';
-    }
-    // Also unwrap if there's significant natural language AND no clear code structure
-    if (hasNaturalLanguage && codeRatio < 0.60) {
-      return '\n' + code.trim() + '\n';
-    }
-    return match;
+  if (!text || !String(text).includes('```')) return text;
+  return String(text).replace(/```([^\n`]*)\n([\s\S]*?)(?:```|$)/g, (match, lang, code) => {
+    if (!code.trim()) return match;
+    if (!isProseCodeFence(code)) return match;
+    return '\n' + code.trim() + '\n';
   });
 }
 
@@ -1918,6 +2011,8 @@ function cleanResponse(text, userMessage = '') {
     clean = fixCodeBlockPlacement(clean);
     clean = reformatCodeBlocks(clean);
   }
+  // Final pass: any fence still wrapping plain prose is released as text.
+  clean = unwrapPlainTextCodeBlocks(clean);
 
   // FINAL SAFETY NET: backend/identity leak protection.
   // Code blocks are PROTECTED — only prose is scanned, so legitimate code
@@ -5486,7 +5581,7 @@ function hasCodeOutsideFences(text) {
     const codeTokens = (trimmed.match(/[{}();=]/g) || []).length;
     const isCode = codeTokens >= 3 || (codeTokens >= 2 && /\b(?:def|class|function|const|let|var|return|import|from|public|private|static|void|int|float|String|print|SELECT|echo)\b|[{};]=/.test(trimmed))
       || /^(?:#include|#define|#ifdef|#ifndef|#endif|#pragma|import |from |export |const |let |var |function |class |def |public |private |protected |static |void |int |float |double |char |string |bool |return |if |else|for |while |switch |case |try |catch |elif |except |finally |with |as |yield |async |await |print|self\.|this\.|super\()/.test(trimmed)
-      || /^\s*(?:\/\/|#|\/\*|\*\/|\*|<!--)/.test(trimmed)
+      || /^\s*(?:\/\/|\/\*|\*\/|<!--|#!|#include|#define|#pragma)/.test(trimmed)
       || /^\s*\}[\s;]*$/.test(trimmed) || /^\s*\{[\s]*$/.test(trimmed)
       || /^\s*(?:<\/?[a-zA-Z][\w-]*)/.test(trimmed)
       || /\bprintf\s*\(/.test(trimmed) || /\bconsole\.log\s*\(/.test(trimmed) || /\bSystem\.out\./.test(trimmed);
@@ -7404,7 +7499,14 @@ export default {
               if (directResult && directResult.trim()) content = directResult.trim();
             } catch {}
           }
-          if (content) return jsonOk({ response: content, session_id: sessionId, type: 'chat' });
+          if (content) {
+            const directClean = cleanResponse(content, message);
+            if (memUserId) {
+              try { ctx.waitUntil(updateAndStoreUserMemory(env, memUserId, history, message, directClean)); } catch {}
+            }
+            brainLearn(ctx, env, { text: directClean, query: message, session_id: sessionId, source: 'acronous' });
+            return jsonOk({ response: directClean, session_id: sessionId, type: 'chat' });
+          }
         }
 
         // PURE PROCESSING: Direct Wikipedia infobox lookup for role queries (fast, no LLM).
@@ -8101,9 +8203,20 @@ export default {
           // SECONDARY: stream from Ollama coder model (self-hosted, unlimited,
           // higher quality for complex code) — trimmed context keeps prefill fast.
           if (resolveOllamaBases(env).length) {
+            let codeStall = null;
             try {
               const model = env.OLLAMA_CODE_MODEL || env.OLLAMA_MODEL || 'qwen2.5-coder:7b';
               const codeMaxTokens = parseInt(env.OLLAMA_CODE_MAX_TOKENS || '8192');
+              // Abort the upstream Ollama request when the client disconnects
+              // or the stream stalls. Without this a cancelled browser request
+              // left llama-server generating up to 8192 tokens on the 4-core
+              // box for many minutes, starving every other chat.
+              const codeCtrl = new AbortController();
+              codeStall = setTimeout(() => { try { codeCtrl.abort(); } catch {} }, 90000);
+              const armCodeWatchdog = () => {
+                clearTimeout(codeStall);
+                codeStall = setTimeout(() => { try { codeCtrl.abort(); } catch {} }, 90000);
+              };
               const resp = await fetch(`${resolveOllamaBases(env)[0]}/api/chat`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -8112,7 +8225,8 @@ export default {
                 // one-liners); 0.7 gives clean, correct blocks. think:false —
                 // thinking would eat the token budget before the answer.
                 // num_ctx pinned to OLLAMA_CTX (KV-cache reuse — see contract).
-                body: JSON.stringify({ model, messages: codeMsgs, stream: true, keep_alive: '24h', options: { num_predict: codeMaxTokens, num_ctx: OLLAMA_CTX, temperature: 0.7, top_p: 0.9 } }),
+                body: JSON.stringify({ model, messages: codeMsgs, stream: true, think: false, keep_alive: '24h', options: { num_predict: codeMaxTokens, num_ctx: OLLAMA_CTX, temperature: 0.7, top_p: 0.9 } }),
+                signal: codeCtrl.signal,
               });
               if (resp.ok && resp.body) {
                 let streamedAny = false;
@@ -8127,6 +8241,7 @@ export default {
                       while (true) {
                         const { done, value } = await reader.read();
                         if (done) break;
+                        armCodeWatchdog();
                         buffer += decoder.decode(value, { stream: true });
                         const lines = buffer.split('\n');
                         buffer = lines.pop();
@@ -8146,17 +8261,28 @@ export default {
                         }
                       }
                     } catch {}
-                    // NEVER end empty — guarantee the client gets a visible message
-                    if (!streamedAny) {
-                      controller.enqueue(encoder.encode(`data: ${JSON.stringify({ content: "I couldn't generate that code right now. Please try again in a moment." })}\n\n`));
-                    }
-                    controller.enqueue(encoder.encode(`data: ${JSON.stringify({ done: true, session_id: sessionId, type: 'chat' })}\n\n`));
-                    controller.close();
-                  }
+                    clearTimeout(codeStall);
+                    try {
+                      // NEVER end empty — guarantee the client gets a visible message
+                      if (!streamedAny) {
+                        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ content: "I couldn't generate that code right now. Please try again in a moment." })}\n\n`));
+                      }
+                      controller.enqueue(encoder.encode(`data: ${JSON.stringify({ done: true, session_id: sessionId, type: 'chat' })}\n\n`));
+                      controller.close();
+                    } catch {}
+                  },
+                  cancel() {
+                    clearTimeout(codeStall);
+                    try { codeCtrl.abort(); } catch {}
+                    try { reader.cancel(); } catch {}
+                  },
                 });
                 return new Response(stream, { headers: sseHeaders });
               }
-            } catch {}
+              clearTimeout(codeStall);
+            } catch {
+              clearTimeout(codeStall);
+            }
           }
           // FALLBACK (no Ollama / fetch failed): single self-hosted call.
           // tryWorkersAIChat is just a callOllama wrapper — racing both

@@ -19,7 +19,7 @@ const _textNames = {
 
 Future<MessageAttachment?> platformPickFolder() async {
   try {
-    final path = await FilePicker.platform.getDirectoryPath(
+    final path = await FilePicker.getDirectoryPath(
       dialogTitle: 'Choose a folder to analyze',
     );
     if (path == null || path.trim().isEmpty) return null;
@@ -96,7 +96,7 @@ String _safeRel(String raw) {
 /// Creates a real folder with generated files on the user's own device.
 Future<String> platformCreateLocalFolder(String prompt, Map<String, dynamic> plan) async {
   try {
-    final parent = await FilePicker.platform.getDirectoryPath(
+    final parent = await FilePicker.getDirectoryPath(
       dialogTitle: 'Choose where to create the folder',
     );
     if (parent == null || parent.trim().isEmpty) return 'Folder creation cancelled.';

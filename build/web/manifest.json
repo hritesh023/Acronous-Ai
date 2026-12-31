@@ -5,7 +5,7 @@
     "display": "standalone",
     "background_color": "#111118",
     "theme_color": "#111118",
-    "description": "Acronous AI - AI Chat Assistant",
+    "description": "Acronous AI — chat, vision and camera image analysis, coding help, image and video generation by Acronous.",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [

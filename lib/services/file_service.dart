@@ -60,19 +60,28 @@ class FileService {
     List<String>? allowedExtensions,
   }) async {
     final config = AppConfig.instance;
-    final result = await FilePicker.platform.pickFiles(
+    // file_picker >= 13 exposes static pickers that return PlatformFile
+    // objects directly (no FilePicker.platform / result.files wrapper).
+    final files = await FilePicker.pickFiles(
       type: FileType.custom,
       allowedExtensions: allowedExtensions ?? config.allowedFileExtensions,
     );
-    if (result == null) return null;
-    final file = result.files.single;
+    if (files.isEmpty) return null;
+    final file = files.first;
     final ext = file.extension?.toLowerCase() ?? '';
     final type = _inferType(ext);
+    final path = file.path;
     Uint8List? bytes;
-    if (file.bytes != null) {
-      bytes = file.bytes;
-    } else if (type == AttachmentType.image && file.path != null) {
-      bytes = await File(file.path!).readAsBytes();
+    // Web and content-URI files have no usable filesystem path — load bytes
+    // eagerly. Images always load bytes so a thumbnail can be shown at once.
+    if (kIsWeb || path == null || type == AttachmentType.image) {
+      try {
+        bytes = await file.readAsBytes();
+      } catch (_) {
+        if (path != null && type == AttachmentType.image) {
+          bytes = await File(path).readAsBytes();
+        }
+      }
     }
     if (kIsWeb && bytes != null) {
       return MessageAttachment(
@@ -82,10 +91,18 @@ class FileService {
         bytes: bytes,
       );
     }
-    if (file.path == null) return null;
+    if (path == null) {
+      if (bytes == null) return null;
+      return MessageAttachment(
+        name: file.name,
+        path: file.name,
+        type: type,
+        bytes: bytes,
+      );
+    }
     return MessageAttachment(
       name: file.name,
-      path: file.path!,
+      path: path,
       type: type,
       bytes: bytes,
     );

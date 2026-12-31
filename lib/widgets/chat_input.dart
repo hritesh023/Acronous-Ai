@@ -194,6 +194,11 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
                           icon: Icons.camera_alt_outlined,
                           color: cs.onSurfaceVariant,
                           tooltip: 'Camera',
+                          // Fire on pointer-down: on mobile web, tapping
+                          // outside the focused TextField dismisses the
+                          // keyboard and shifts the layout, which used to
+                          // cancel the first tap on this button.
+                          fireOnTapDown: true,
                           onTap: () => chat.analyzeWithCamera(context),
                         ),
                         Padding(
@@ -242,12 +247,14 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
     required Color color,
     required VoidCallback onTap,
     String? tooltip,
+    bool fireOnTapDown = false,
   }) {
     return Tooltip(
       message: tooltip ?? '',
       child: InkWell(
         borderRadius: BorderRadius.circular(20),
-        onTap: onTap,
+        onTapDown: fireOnTapDown ? (_) => onTap() : null,
+        onTap: fireOnTapDown ? () {} : onTap,
         child: SizedBox(
           width: 40,
           height: 40,
@@ -335,6 +342,15 @@ class _ChatInputState extends State<ChatInput> with WidgetsBindingObserver {
             width: 64,
             height: 64,
             fit: BoxFit.cover,
+            cacheWidth: 192,
+            gaplessPlayback: true,
+            errorBuilder: (_, _, _) => Container(
+              width: 64,
+              height: 64,
+              color: cs.surfaceContainerHighest,
+              child: Icon(Icons.broken_image_outlined,
+                  size: 24, color: cs.onSurfaceVariant),
+            ),
           ),
         ),
         Positioned(

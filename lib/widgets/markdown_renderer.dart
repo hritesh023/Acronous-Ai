@@ -2,6 +2,7 @@ import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../utils/code_fence_sanitizer.dart';
 
 class MarkdownRenderer extends StatelessWidget {
   final String content;
@@ -26,10 +27,11 @@ class MarkdownRenderer extends StatelessWidget {
   String _preprocessCodeBlocks(String text) {
     // Step 0: If the entire response looks like raw code without fences, wrap it
     text = _wrapBareCode(text);
-    // Step 0.5: Expand compressed code blocks (few lines with long content)
+    // Step 0.5: Unwrap code blocks that contain natural language prose BEFORE
+    // code reformatting so prose is never rewritten into a code block.
+    text = unwrapProseCodeBlocks(text);
+    // Step 0.7: Expand compressed code blocks (few lines with long content)
     text = _expandCompressedCodeBlocks(text);
-    // Step 0.7: Unwrap code blocks that contain natural language prose
-    text = _unwrapProseCodeBlocks(text);
     final lines = text.split('\n');
     final result = <String>[];
     int i = 0;
@@ -69,75 +71,6 @@ class MarkdownRenderer extends StatelessWidget {
     return result.join('\n');
   }
 
-  /// Unwrap code blocks that contain natural language prose instead of code.
-  /// The LLM sometimes wraps general knowledge answers in ``` blocks.
-  String _unwrapProseCodeBlocks(String text) {
-    return text.replaceAllMapped(
-      RegExp(r'```(\w*)\n([\s\S]*?)```', multiLine: true),
-      (match) {
-        final code = match.group(2) ?? '';
-        final trimmed = code.trim();
-        if (trimmed.isEmpty) return match.group(0)!;
-
-        final lines = trimmed.split('\n');
-        final nonEmptyLines = lines.where((l) => l.trim().isNotEmpty).toList();
-        if (nonEmptyLines.isEmpty) return match.group(0)!;
-
-        // If the content has natural language patterns, it's likely prose
-        final fullText = nonEmptyLines.join(' ');
-        final hasNaturalLanguage = RegExp(
-          r'\b(?:the|a|an|is|are|was|were|has|have|had|can|could|would|should|will|shall|may|might|must|for|and|but|or|not|with|from|to|in|on|at|by|as|of|that|this|which|who|where|when|how|what|why|because|since|while|although|however|therefore|moreover|furthermore|nevertheless|consequently|accordingly)\b',
-          caseSensitive: false,
-        ).hasMatch(fullText);
-
-        if (!hasNaturalLanguage) return match.group(0)!;
-
-        // Count prose vs code lines
-        int proseLineCount = 0;
-        int codeLikeCount = 0;
-        for (final line in nonEmptyLines) {
-          final l = line.trim();
-          // Strong code indicators
-          if (RegExp(r'[{}();=]').hasMatch(l) && l.length > 10) {
-            codeLikeCount++;
-            continue;
-          }
-          if (RegExp(r'^(?:#include|#define|import |from |export |const |let |var |function |class |def |public |private |protected |static |void |int |float |double |return |if |else|for |while |switch |case |try |catch )').hasMatch(l)) {
-            codeLikeCount++;
-            continue;
-          }
-          if (RegExp(r'^\s*(?://|#|/\*|\*/|<!--)').hasMatch(l)) {
-            codeLikeCount++;
-            continue;
-          }
-          // Prose indicators
-          if (l.length > 15 && RegExp(r'^[A-Z]').hasMatch(l) && RegExp(r'[.!?]\s*$').hasMatch(l)) {
-            proseLineCount++;
-            continue;
-          }
-          if (RegExp(r'^[-•*]\s+[A-Z]').hasMatch(l)) {
-            proseLineCount++;
-            continue;
-          }
-          if (l.length > 30 && !RegExp(r'[{};=<>]').hasMatch(l) && RegExp(r'[a-z]{4,}').hasMatch(l)) {
-            proseLineCount++;
-          }
-        }
-
-        final total = nonEmptyLines.length;
-        final proseRatio = total > 0 ? proseLineCount / total : 0;
-        final codeRatio = total > 0 ? codeLikeCount / total : 0;
-
-        // Unwrap if majority is prose or very low code ratio
-        // Preserve surrounding newlines so adjacent text doesn't merge
-        if (proseRatio > 0.35 || codeRatio < 0.30) {
-          return '\n$trimmed\n';
-        }
-        return match.group(0)!;
-      },
-    );
-  }
-
   /// Detects raw code that has no markdown fences and wraps it in ``` blocks.
   /// This handles the case where the LLM returns code starting with { or
   /// other code tokens without surrounding ``` fences.
@@ -148,37 +81,47 @@ class MarkdownRenderer extends StatelessWidget {
     if (trimmed.contains('```')) return text;
 
     final lines = trimmed.split('\n');
-    // Check if content looks like code (not prose)
-    // Require structural syntax indicators, not just keywords
-    // (words like "if", "for", "return" appear in natural language)
-    final hasStructuralSyntax = RegExp(r'[{}();=]|=>|===|!==');
+    // Check if content looks like code (not prose). Natural answers often
+    // contain parentheses, '=' or ';' — only real code syntax counts:
+    // braces, statement terminators, operators, markup tags or code keywords.
+    final hasStructuralSyntax = RegExp(
+      r'[{}]|;\s*$|=>|===|!==|^\s*(?:def|class|function|const|let|var|import|from|export|public|private|static|void|return|print|console\.|#include|#define|SELECT|INSERT|UPDATE|DELETE|CREATE)\b',
+      multiLine: true,
+    );
     int codeLineCount = 0;
     int totalLines = 0;
+    int strongCount = 0;
     for (final line in lines) {
       final l = line.trim();
       if (l.isEmpty) continue;
       totalLines++;
-      // A line is only "code" if it has structural syntax OR is a comment/pragma
-      // Keywords alone are NOT enough — "if you have a question" is not code
+      final isStrong = RegExp(r'[{}]|;\s*$|=>|===|!==|</?[A-Za-z][\w-]*[^>]*>')
+              .hasMatch(l) ||
+          RegExp(
+            r'^\s*(?:def|class|function|const|let|var|import|from|export|public|private|static|void|int|float|double|String|return|print|console\.|#include|#define|SELECT|INSERT|UPDATE|DELETE|CREATE)\b',
+          ).hasMatch(l);
+      if (isStrong) strongCount++;
       if (hasStructuralSyntax.hasMatch(l) ||
+          isStrong ||
           l.startsWith('//') ||
           l.startsWith('#!/') ||
-          l.startsWith('/*') ||
-          l.startsWith('* ') ||
-          (l.startsWith('{') && l.endsWith('}')) ||
-          (l.startsWith('(') && l.endsWith(')'))) {
+          l.startsWith('/*')) {
         codeLineCount++;
       }
     }
-    // Very strict: >80% of lines must have structural syntax to auto-wrap
-    // This prevents false positives on natural language with occasional keywords
-    if (totalLines >= 2 && codeLineCount / totalLines > 0.8) {
+    // Very strict: >80% of lines must have real code syntax AND at least one
+    // unambiguous code construct. This prevents prose with parentheses or
+    // equations from being wrapped as a code block.
+    if (totalLines >= 2 &&
+        codeLineCount / totalLines > 0.8 &&
+        strongCount > 0) {
       final lang = _detectLanguage(trimmed);
       return '```$lang\n$trimmed\n```';
     }
-    // Single line: only wrap if it's long AND has braces/semicolons (actual code)
+    // Single line: only wrap if it's long AND has braces or a code statement.
     if (totalLines == 1 && codeLineCount == 1 && trimmed.length > 80 &&
-        (trimmed.contains('{') || trimmed.contains(';'))) {
+        (trimmed.contains('{') ||
+            (trimmed.contains(';') && strongCount > 0))) {
       final lang = _detectLanguage(trimmed);
       return '```$lang\n$trimmed\n```';
     }

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
@@ -22,6 +23,7 @@ import '../services/speech_service.dart';
 import '../services/tts_service.dart';
 import '../services/overlay_service.dart';
 import '../services/continuous_voice_service.dart';
+import '../utils/code_fence_sanitizer.dart';
 import '../widgets/camera_screen.dart';
 
 class ChatProvider extends ChangeNotifier {
@@ -113,6 +115,9 @@ class ChatProvider extends ChangeNotifier {
 
   static String _sanitizeAssistantText(String text, {bool allowThirdParty = false}) {
     if (text.trim().isEmpty) return '';
+    // Models occasionally wrap ordinary answers in ``` fences. Unwrap those
+    // BEFORE protecting code blocks so prose never renders as a copy-code box.
+    text = unwrapProseCodeBlocks(text);
     // PROTECT fenced code blocks — their contents (indentation, brackets,
     // URLs, identifiers) must NEVER be altered by the sanitizer
     final codeBlocks = <String>[];
@@ -668,7 +673,8 @@ class ChatProvider extends ChangeNotifier {
       _cachedGpsCoords = '$lat,$lng';
 
       try {
-        final placemarks = await geocoding.placemarkFromCoordinates(lat, lng);
+        final placemarks =
+            await geocoding.Geocoding().placemarkFromCoordinates(lat, lng);
         if (placemarks.isNotEmpty) {
           final place = placemarks.first;
           final parts = <String>[];
@@ -2410,16 +2416,32 @@ class ChatProvider extends ChangeNotifier {
     }
   }
 
+  bool _cameraOpening = false;
+
+  void _addCapturedImage(String path, Uint8List? bytes) {
+    final attachment = MessageAttachment(
+      name: 'camera_${DateTime.now().millisecondsSinceEpoch}.jpg',
+      path: path,
+      type: AttachmentType.image,
+      bytes: bytes,
+    );
+    _pendingAttachments.add(attachment);
+    notifyListeners();
+  }
+
   Future<void> analyzeWithCamera(BuildContext context) async {
+    // Guard against double-taps pushing two camera routes at once — the
+    // second route used to steal the first one's camera session.
+    if (_cameraOpening) return;
+    _cameraOpening = true;
     try {
-      final result = await Navigator.push<(String?, CameraResult)>(
+      final result = await Navigator.push<CameraCaptureResult>(
         context,
         MaterialPageRoute(builder: (_) => const CameraScreen()),
       );
       if (result == null) return;
-      final (imagePath, cameraResult) = result;
-      if (imagePath == null) {
-        if (cameraResult == CameraResult.error && context.mounted) {
+      if (result.status == CameraResult.error) {
+        if (context.mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: const Text('Failed to capture image'),
@@ -2432,13 +2454,23 @@ class ChatProvider extends ChangeNotifier {
         }
         return;
       }
-      final attachment = MessageAttachment(
-        name: 'camera_${DateTime.now().millisecondsSinceEpoch}.jpg',
-        path: imagePath,
-        type: AttachmentType.image,
-      );
-      _pendingAttachments.add(attachment);
-      notifyListeners();
+      if (result.path == null && result.bytes == null) return;
+      final imagePath = result.path ?? '';
+      var bytes = result.bytes;
+      // Thumbnail preview needs bytes immediately. CameraScreen returns them
+      // with the photo; fall back to reading the file if they are missing.
+      if (bytes == null && imagePath.isNotEmpty) {
+        try {
+          bytes = await FileService.readAttachmentBytes(
+            MessageAttachment(
+              name: 'camera.jpg',
+              path: imagePath,
+              type: AttachmentType.image,
+            ),
+          );
+        } catch (_) {}
+      }
+      _addCapturedImage(imagePath, bytes);
     } catch (e) {
       try {
         final image = await _fileService.pickImageFromCamera();
@@ -2458,6 +2490,8 @@ class ChatProvider extends ChangeNotifier {
           );
         }
       }
+    } finally {
+      _cameraOpening = false;
     }
   }
 
@@ -2507,16 +2541,19 @@ class ChatProvider extends ChangeNotifier {
       MessageAttachment? attachment;
       if (source == ImageSource.camera) {
         try {
-          final result = await Navigator.push<(String?, CameraResult)>(
+          final result = await Navigator.push<CameraCaptureResult>(
             context,
             MaterialPageRoute(builder: (_) => const CameraScreen()),
           );
-          final imagePath = result?.$1;
-          if (imagePath != null) {
+          if (result != null &&
+              result.status != CameraResult.cancelled &&
+              result.status != CameraResult.error &&
+              (result.path != null || result.bytes != null)) {
             attachment = MessageAttachment(
               name: 'camera_${DateTime.now().millisecondsSinceEpoch}.jpg',
-              path: imagePath,
+              path: result.path ?? '',
               type: AttachmentType.image,
+              bytes: result.bytes,
             );
           }
         } catch (_) {
