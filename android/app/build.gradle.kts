@@ -47,14 +47,9 @@ android {
             signingConfig = if (keystorePropertiesFile.exists()) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
             isMinifyEnabled = false
             isShrinkResources = false
-            ndk {
-                debugSymbolLevel = "none"
-            }
-        }
-    }
-    packaging {
-        jniLibs {
-            keepDebugSymbols += "**/*.so"
+            // Keep AGP's default native debug-symbol stripping: Flutter 3.50.3
+            // verifies that libflutter/libapp symbols are packaged under
+            // BUNDLE-METADATA and fails `flutter build appbundle` otherwise.
         }
     }
 }

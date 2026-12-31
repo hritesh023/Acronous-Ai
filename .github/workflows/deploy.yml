@@ -103,6 +103,21 @@ jobs:
               "$STORE_PASSWORD" "$KEY_PASSWORD" "$KEY_ALIAS" > android/key.properties
           fi
 
+      - name: Ensure Android cmdline-tools (apkanalyzer for appbundle check)
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "Android SDK: $SDK"
+          if [ ! -d "$SDK/cmdline-tools" ] || ! find "$SDK/cmdline-tools" -name apkanalyzer -type f | grep -q .; then
+            echo "Installing Android command-line tools..."
+            mkdir -p "$SDK/cmdline-tools"
+            curl -fsSL --retry 3 -o /tmp/cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            rm -rf /tmp/cmdline-tools-unzip && mkdir -p /tmp/cmdline-tools-unzip
+            unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools-unzip
+            rm -rf "$SDK/cmdline-tools/latest"
+            mv /tmp/cmdline-tools-unzip/cmdline-tools "$SDK/cmdline-tools/latest"
+          fi
+          find "$SDK/cmdline-tools" -name apkanalyzer -type f | head -3
+
       - name: Build APK and App Bundle
         run: |
           flutter pub get
